@@ -1,0 +1,12 @@
+#@ portage: 3.0.65
+#@ command: LC_ALL=C emerge --pretend --verbose --oneshot --color=n --nospinner --reinstall-atoms media-libs/mesa:0 =media-libs/mesa-24.1.0:0::gentoo
+#@ origin: SYNTHETIC (hand-written to the documented output format; replace with a real capture)
+These are the packages that would be merged, in order:
+
+Calculating dependencies  ... done!
+Dependency resolution took 0.41 s (backtrack: 0/20).
+
+[ebuild   R    ] media-libs/mesa-24.1.0:0::gentoo  USE="X llvm -debug" 0 KiB
+[ebuild   R    ] x11-libs/libdrm-2.4.120:0::gentoo  USE="-valgrind" 0 KiB
+
+Total: 2 packages (2 reinstalls), Size of downloads: 0 KiB

@@ -1,0 +1,19 @@
+//! `port` — a frontend and workflow orchestrator for Gentoo's Portage.
+pub mod backend;
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod elevate;
+pub mod emerge_guard;
+pub mod errors;
+pub mod extras;
+pub mod exitcode;
+pub mod jsonout;
+pub mod notify;
+pub mod preflight;
+pub mod resolver;
+pub mod runner;
+pub mod timing;
+pub mod tune;
+pub mod ui;
+pub mod workflow;

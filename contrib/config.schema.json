@@ -1,0 +1,303 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "behavior": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_ask": {
+          "default": true,
+          "type": "boolean"
+        },
+        "autounmask": {
+          "default": true,
+          "type": "boolean"
+        },
+        "confirm_removals": {
+          "default": true,
+          "type": "boolean"
+        },
+        "stop_on_failure": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "binpkg": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "default": "inherit",
+          "enum": [
+            "inherit",
+            "local",
+            "remote",
+            "local-only",
+            "remote-only"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "history": {
+      "additionalProperties": false,
+      "properties": {
+        "max_bytes": {
+          "default": 4194304,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "interface": {
+      "additionalProperties": false,
+      "properties": {
+        "larry": {
+          "default": true,
+          "type": "boolean"
+        },
+        "mouse": {
+          "default": true,
+          "type": "boolean"
+        },
+        "notify": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "output": {
+      "additionalProperties": false,
+      "properties": {
+        "quiet_build": {
+          "default": true,
+          "type": "boolean"
+        },
+        "save_session_logs": {
+          "default": true,
+          "type": "boolean"
+        },
+        "timestamps": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "paths": {
+      "additionalProperties": false,
+      "properties": {
+        "boot_dir": {
+          "default": "/boot",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "distdir": {
+          "default": "/var/cache/distfiles",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "eix_cache": {
+          "default": "/var/cache/eix/portage.eix",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "emerge_log": {
+          "default": "/var/log/emerge.log",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "etc_dir": {
+          "default": "/etc",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "log_dir": {
+          "default": "/var/log/portage",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "pkgdir": {
+          "default": "/var/cache/binpkgs",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "portage_tmpdir": {
+          "default": "/var/tmp/portage",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "preserved_libs_registry": {
+          "default": "/var/lib/portage/preserved_libs_registry",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "repos_dir": {
+          "default": "/var/db/repos",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "run_dir": {
+          "default": "/run/port",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "src_dir": {
+          "default": "/usr/src",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "state_dir": {
+          "description": "default: /var/lib/port as root, $XDG_STATE_HOME/port otherwise",
+          "type": "string"
+        },
+        "vdb": {
+          "default": "/var/db/pkg",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "world_file": {
+          "default": "/var/lib/portage/world",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "preflight": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "timeout_secs": {
+          "default": 5,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "resolver": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_select_exact": {
+          "default": true,
+          "type": "boolean"
+        },
+        "fuzzy_distance": {
+          "default": 2,
+          "maximum": 5,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fuzzy_matching": {
+          "default": true,
+          "type": "boolean"
+        },
+        "use_eix": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "tuning": {
+      "additionalProperties": false,
+      "properties": {
+        "collect": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ui": {
+      "additionalProperties": false,
+      "properties": {
+        "animations": {
+          "default": true,
+          "type": "boolean"
+        },
+        "compact_install": {
+          "default": true,
+          "type": "boolean"
+        },
+        "show_package_details": {
+          "default": true,
+          "type": "boolean"
+        },
+        "show_recent_output": {
+          "default": true,
+          "type": "boolean"
+        },
+        "theme": {
+          "default": "catppuccin-mocha",
+          "enum": [
+            "catppuccin-mocha",
+            "catppuccin-latte",
+            "gentoo",
+            "mono",
+            "custom"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "update": {
+      "additionalProperties": false,
+      "properties": {
+        "backtrack": {
+          "description": "--backtrack=N (Portage default 10)",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "changed_use": {
+          "default": false,
+          "type": "boolean"
+        },
+        "deep": {
+          "default": true,
+          "type": "boolean"
+        },
+        "depclean": {
+          "default": true,
+          "type": "boolean"
+        },
+        "eix_update": {
+          "default": true,
+          "type": "boolean"
+        },
+        "keep_going": {
+          "default": false,
+          "type": "boolean"
+        },
+        "newuse": {
+          "default": true,
+          "type": "boolean"
+        },
+        "preserved_rebuild": {
+          "default": true,
+          "type": "boolean"
+        },
+        "sync": {
+          "default": true,
+          "type": "boolean"
+        },
+        "with_bdeps": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "title": "port configuration",
+  "type": "object"
+}

@@ -1,0 +1,499 @@
+use crate::config::BinpkgMode;
+use crate::workflow::rebuild::{validate_flags, Mode, Override, Var};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(name = "port", version = concat!(env!("CARGO_PKG_VERSION"), " \u{2014} Gentoo Portage TUI, not MacPorts"), about = "A friendly frontend for Gentoo's Portage", long_about = None)]
+pub struct Cli {
+    /// Use this configuration file instead of ~/.config/port/config.toml
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+    /// Never use the compact interface; show ordinary terminal output
+    #[arg(long, global = true)]
+    pub no_tui: bool,
+    /// Resolve and preview only: print what would run and exit 0 without changing anything
+    #[arg(long, global = true, alias = "check")]
+    pub dry_run: bool,
+    /// Machine-readable output for check, doctor, world, stats, news and clean --report
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Sync, update @world, clean dependencies, rebuild preserved libraries
+    Update(UpdateArgs),
+    /// Resolve package names and install them (alias: install)
+    #[command(visible_alias = "install")]
+    Emerge(InstallArgs),
+    /// Deselect and remove packages safely
+    Remove(RemoveArgs),
+    /// Search available packages (needs eix)
+    Search(SearchArgs),
+    /// Show details about a package
+    Info(InfoArgs),
+    /// Show previous transactions
+    History(HistoryArgs),
+    /// Run read-only system health checks
+    Check(CheckArgs),
+    /// Dependency cleanup (default), or distfile / preserved-library maintenance
+    Clean(CleanArgs),
+    /// Synchronize repositories and refresh the eix index
+    Sync,
+    /// Pass arguments straight to emerge, unmodified
+    #[command(name = "raw-emerge", disable_help_flag = true, disable_version_flag = true, trailing_var_arg = true)]
+    RawEmerge {
+        #[arg(allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Find which installed package owns a file (needs equery)
+    Belongs { path: String },
+    /// Review and apply (or revert) Portage's keyword/USE/license/mask suggestions
+    Autounmask(AutounmaskArgs),
+    /// Re-emerge an installed atom from source with requested/recorded flag overrides (unrelated to emerge's --rebuild-if-new-slot / --rebuild-if-new-rev); interactive when no flags given
+    Rebuild(RebuildArgs),
+    /// Check that the last `port rebuild` of a package really replaced it with the requested flags
+    Verify(VerifyArgs),
+    /// Binary package tools
+    Binpkg {
+        #[command(subcommand)]
+        action: BinpkgAction,
+    },
+    /// Show the active configuration, or `config check [FILE]` to validate one offline
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+    /// Cumulative merge statistics from emerge.log
+    Stats,
+    /// Check the environment: Portage version, tools, config, directories, privileges
+    Doctor,
+    /// Edit a file under /etc/portage with your editor, under a lock (needs root)
+    Edit { file: String },
+    /// List GLSA security advisories affecting this system (read-only)
+    Security,
+    /// A cow says moo
+    Moo,
+    /// One tip about port
+    Tip,
+    /// Print a shell completion script
+    Completions { shell: clap_complete::Shell },
+    /// Print the man page (roff) to stdout
+    Man,
+    /// Advisory build-parallelism estimate from recorded runs (never edits any file)
+    Tune(TuneArgs),
+    /// (internal) Run dashboard actions by id, e.g. `queue update,search`; used when the dashboard re-runs a queue as root
+    #[command(hide = true)]
+    Queue(QueueArgs),
+    /// List @world with installed version, slot and last build time (read-only)
+    World,
+    /// Say whether a package is in @world or only pulled in as a dependency (read-only)
+    Why { atom: String },
+    /// List unread Gentoo news items (read-only; read them with `eselect news read`)
+    News,
+    /// Read-only diagnostics
+    Debug {
+        #[command(subcommand)]
+        action: DebugAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigAction {
+    /// Validate a config file offline (default: the active user config path)
+    Check { file: Option<PathBuf> },
+    /// Print the JSON Schema of the config file
+    Schema,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DebugAction {
+    /// Show which vdb files hold the recorded build flags of an installed package
+    Vdb { package: String },
+}
+
+#[derive(Args, Debug)]
+pub struct QueueArgs {
+    /// Comma-separated action ids (update, install, remove, search, inspect, history, maintenance, raw-emerge)
+    pub items: String,
+    #[arg(long, value_enum, default_value = "inherit")]
+    pub binpkg: BinpkgMode,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct CheckArgs {
+    /// Also run the slow scans (revdep-rebuild --pretend, eix-test-obsolete); takes a while
+    #[arg(long)]
+    pub full: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct TuneArgs {
+    /// fast | balanced | quiet
+    #[arg(long, value_enum, default_value = "balanced")]
+    pub profile: TuneProfile,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuneProfile {
+    Fast,
+    #[default]
+    Balanced,
+    Quiet,
+}
+
+#[derive(Args, Debug)]
+pub struct VerifyArgs {
+    /// Package name or category/name
+    pub package: String,
+    /// Also consider rebuilds that never finished
+    #[arg(long)]
+    pub include_interrupted: bool,
+}
+
+#[derive(Args, Debug, Default)]
+#[command(after_help = "EXAMPLES (a rebuild changes only the one package; make.conf is never touched):
+  sudo port rebuild nvim                                  guided choices (optimization, CPU, LTO, extra flags)
+  sudo port rebuild nvim --append-cflags='-g'             add debug symbols to the current CFLAGS
+  sudo port rebuild nvim --append-cflags='-O3 -march=native' --append-cxxflags='-O3 -march=native'
+  sudo port rebuild nvim --cflags='-O2 -pipe' --cxxflags='-O2 -pipe'     REPLACE the flags completely
+  sudo port rebuild nvim --append-ldflags='-Wl,-O1'       linker flags
+  sudo port rebuild alacritty --append-rustflags='-C target-cpu=native'   Rust packages use RUSTFLAGS, not CFLAGS
+  port --dry-run rebuild nvim --append-cflags='-g'        preview only, nothing runs
+
+TIPS: use quotes around values; --append-* adds to what the build uses now, --cflags replaces it;
+later duplicate flags win (e.g. the last -O level). Check the result with `port verify <pkg>`.")]
+pub struct RebuildArgs {
+    /// Installed package: name, category/name, or exact atom
+    pub package: String,
+    /// Replace CFLAGS for this rebuild
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE", conflicts_with = "append_cflags")]
+    pub cflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE", conflicts_with = "append_cxxflags")]
+    pub cxxflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE", conflicts_with = "append_ldflags")]
+    pub ldflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE", conflicts_with = "append_fflags")]
+    pub fflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE", conflicts_with = "append_fcflags")]
+    pub fcflags: Option<String>,
+    /// Replace RUSTFLAGS (Rust packages only), e.g. '-C target-cpu=native'
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE", conflicts_with = "append_rustflags")]
+    pub rustflags: Option<String>,
+    /// Append to the effective CFLAGS (read with portageq)
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE")]
+    pub append_cflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE")]
+    pub append_cxxflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE")]
+    pub append_ldflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE")]
+    pub append_fflags: Option<String>,
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE")]
+    pub append_fcflags: Option<String>,
+    /// Append to RUSTFLAGS (Rust packages only), e.g. '-C target-cpu=native'
+    #[arg(long, allow_hyphen_values = true, value_name = "VALUE")]
+    pub append_rustflags: Option<String>,
+    /// Allow --append-* to use the global flag value even if a package.env override for the
+    /// target exists and its effective value cannot be read
+    #[arg(long)]
+    pub trust_global: bool,
+}
+
+impl RebuildArgs {
+    /// Validated overrides in a stable order. Empty = none given (interactive mode).
+    pub fn overrides(&self) -> Result<Vec<Override>, crate::errors::PortError> {
+        let table: [(Var, &Option<String>, &Option<String>); 6] = [
+            (Var::Cflags, &self.cflags, &self.append_cflags),
+            (Var::Cxxflags, &self.cxxflags, &self.append_cxxflags),
+            (Var::Ldflags, &self.ldflags, &self.append_ldflags),
+            (Var::Fflags, &self.fflags, &self.append_fflags),
+            (Var::Fcflags, &self.fcflags, &self.append_fcflags),
+            (Var::Rustflags, &self.rustflags, &self.append_rustflags),
+        ];
+        let mut out = Vec::new();
+        for (var, rep, app) in table {
+            if let Some(v) = rep {
+                out.push(Override { var, mode: Mode::Replace, value: validate_flags(var, v)? });
+            }
+            if let Some(v) = app {
+                out.push(Override { var, mode: Mode::Append, value: validate_flags(var, v)? });
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BinpkgAction {
+    /// Read-only: show the binary package configuration Portage sees
+    Status,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinpkgSource {
+    Local,
+    Remote,
+}
+
+/// Binary package policy flags (map directly to Portage's --usepkg family).
+#[derive(Args, Debug, Default, Clone)]
+pub struct BinpkgArgs {
+    /// Policy: inherit | local (--usepkg) | remote (--getbinpkg) | local-only (--usepkgonly) | remote-only (--getbinpkgonly)
+    #[arg(long = "binpkg", value_enum, value_name = "MODE", conflicts_with = "binpkg_only")]
+    pub binpkg: Option<BinpkgMode>,
+    /// Shorthand for the binaries-only policies: --binpkg-only local | remote
+    #[arg(long = "binpkg-only", value_enum, value_name = "SOURCE")]
+    pub binpkg_only: Option<BinpkgSource>,
+}
+
+impl BinpkgArgs {
+    /// Per-command flags override the configured default.
+    pub fn resolve(&self, configured: BinpkgMode) -> BinpkgMode {
+        match (self.binpkg, self.binpkg_only) {
+            (Some(m), _) => m,
+            (None, Some(BinpkgSource::Local)) => BinpkgMode::LocalOnly,
+            (None, Some(BinpkgSource::Remote)) => BinpkgMode::RemoteOnly,
+            (None, None) => configured,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct AutounmaskArgs {
+    /// Packages (names or atoms) to check
+    pub packages: Vec<String>,
+    /// Remove every block port previously added
+    #[arg(long, conflicts_with = "packages")]
+    pub revert: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct UpdateArgs {
+    /// Only show what would be updated (no root needed)
+    #[arg(short, long)]
+    pub pretend: bool,
+    /// Skip dependency cleanup
+    #[arg(long)]
+    pub no_clean: bool,
+    /// Also update build-time dependencies (--with-bdeps=y)
+    #[arg(long)]
+    pub with_bdeps: bool,
+    #[command(flatten)]
+    pub bin: BinpkgArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct InstallArgs {
+    /// Package names or atoms (category/name, =cat/pkg-1.0, @set)
+    #[arg(required = true)]
+    pub packages: Vec<String>,
+    /// Show what would be merged without merging
+    #[arg(short, long)]
+    pub pretend: bool,
+    /// Do not check for masks / needed config changes first
+    #[arg(long)]
+    pub no_autounmask: bool,
+    #[command(flatten)]
+    pub bin: BinpkgArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct RemoveArgs {
+    #[arg(required = true)]
+    pub packages: Vec<String>,
+    /// Only remove from the world file; do not depclean
+    #[arg(long)]
+    pub deselect_only: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SearchArgs {
+    pub query: String,
+    /// Maximum number of results
+    #[arg(short, long, default_value_t = 25)]
+    pub limit: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct InfoArgs {
+    pub package: String,
+    /// Dependencies (equery depgraph)
+    #[arg(short, long)]
+    pub deps: bool,
+    /// Reverse dependencies (equery depends)
+    #[arg(short, long)]
+    pub rdeps: bool,
+    /// USE flags (equery uses)
+    #[arg(short, long)]
+    pub uses: bool,
+    /// Installed files (equery files)
+    #[arg(short, long)]
+    pub files: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct HistoryArgs {
+    #[arg(short, long, default_value_t = 20)]
+    pub limit: usize,
+    /// Use Portage's own log even when emlop is installed
+    #[arg(long)]
+    pub native: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct CleanArgs {
+    /// Clean obsolete distfiles (eclean-dist) instead of dependencies
+    #[arg(long, conflicts_with_all = ["preserved", "logs", "binpkgs", "report"])]
+    pub distfiles: bool,
+    /// Rebuild packages that use preserved libraries instead of depclean
+    #[arg(long, conflicts_with_all = ["logs", "binpkgs", "report"])]
+    pub preserved: bool,
+    /// Delete Portage build logs and elogs (lists the exact files first)
+    #[arg(long, conflicts_with_all = ["binpkgs", "report"])]
+    pub logs: bool,
+    /// Clean obsolete binary packages (eclean-pkg)
+    #[arg(long, conflicts_with = "report")]
+    pub binpkgs: bool,
+    /// Read-only report of every cleanup category with counts and allocated sizes
+    #[arg(long)]
+    pub report: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(a: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("port").chain(a.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn no_args_is_tui() {
+        assert!(p(&[]).command.is_none());
+    }
+
+    #[test]
+    fn install_alias_and_multi() {
+        match p(&["install", "firefox", "mpv"]).command.unwrap() {
+            Command::Emerge(a) => assert_eq!(a.packages, vec!["firefox", "mpv"]),
+            c => panic!("{c:?}"),
+        }
+        match p(&["emerge", "=app-editors/vim-9.1.0", ">=dev-libs/foo-1"]).command.unwrap() {
+            Command::Emerge(a) => assert_eq!(a.packages.len(), 2),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn update_flags() {
+        match p(&["update", "--pretend", "--no-clean", "--with-bdeps"]).command.unwrap() {
+            Command::Update(a) => assert!(a.pretend && a.no_clean && a.with_bdeps),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_emerge_passes_everything() {
+        match p(&["raw-emerge", "--help"]).command.unwrap() {
+            Command::RawEmerge { args } => assert_eq!(args, vec!["--help"]),
+            c => panic!("{c:?}"),
+        }
+        match p(&["raw-emerge", "-avuDN", "@world", "--version"]).command.unwrap() {
+            Command::RawEmerge { args } => assert_eq!(args, vec!["-avuDN", "@world", "--version"]),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn binpkg_flags_parse_and_resolve() {
+        use BinpkgMode::*;
+        match p(&["emerge", "--binpkg", "local", "nvim"]).command.unwrap() {
+            Command::Emerge(a) => {
+                assert_eq!(a.packages, vec!["nvim"]);
+                assert_eq!(a.bin.resolve(Remote), Local);
+            }
+            c => panic!("{c:?}"),
+        }
+        match p(&["emerge", "--binpkg-only", "remote", "nvim"]).command.unwrap() {
+            Command::Emerge(a) => {
+                assert_eq!(a.packages, vec!["nvim"]);
+                assert_eq!(a.bin.resolve(Inherit), RemoteOnly);
+            }
+            c => panic!("{c:?}"),
+        }
+        match p(&["update", "--binpkg", "remote-only"]).command.unwrap() {
+            Command::Update(a) => assert_eq!(a.bin.resolve(Inherit), RemoteOnly),
+            c => panic!("{c:?}"),
+        }
+        match p(&["update"]).command.unwrap() {
+            Command::Update(a) => assert_eq!(a.bin.resolve(Local), Local, "config default used"),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn contradictory_binpkg_flags_rejected() {
+        assert!(Cli::try_parse_from(["port", "emerge", "--binpkg", "local", "--binpkg-only", "remote", "x"]).is_err());
+        assert!(Cli::try_parse_from(["port", "update", "--binpkg", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["port", "emerge", "--binpkg-only", "local-only", "x"]).is_err());
+    }
+
+    #[test]
+    fn raw_emerge_binpkg_text_is_passthrough() {
+        match p(&["raw-emerge", "--binpkg", "local", "--usepkg"]).command.unwrap() {
+            Command::RawEmerge { args } => assert_eq!(args, vec!["--binpkg", "local", "--usepkg"]),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn rebuild_flags() {
+        match p(&["rebuild", "media-libs/mesa", "--cflags", "-O3 -march=native -pipe", "--append-ldflags", "-Wl,-O1"]).command.unwrap() {
+            Command::Rebuild(a) => {
+                assert_eq!(a.package, "media-libs/mesa");
+                let o = a.overrides().unwrap();
+                assert_eq!(o.len(), 2);
+                assert_eq!((o[0].var, o[0].mode), (Var::Cflags, Mode::Replace));
+                assert_eq!((o[1].var, o[1].mode, o[1].value.as_str()), (Var::Ldflags, Mode::Append, "-Wl,-O1"));
+            }
+            c => panic!("{c:?}"),
+        }
+        match p(&["rebuild", "x/y"]).command.unwrap() {
+            Command::Rebuild(a) => assert!(a.overrides().unwrap().is_empty()),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn rebuild_rejects_bad_input() {
+        for bad in [
+            &["rebuild", "x/y", "--cflags", "-O2", "--append-cflags", "-flto"][..],
+            &["rebuild", "x/y", "--ldflags", "-a", "--append-ldflags", "-b"][..],
+            &["rebuild", "x/y", "--cflags", "-O2", "--cflags", "-O3"][..],
+            &["rebuild", "x/y", "--bogus", "1"][..],
+            &["rebuild"][..],
+        ] {
+            assert!(Cli::try_parse_from(std::iter::once("port").chain(bad.iter().copied())).is_err(), "{bad:?}");
+        }
+        match p(&["rebuild", "x/y", "--cflags", "O3"]).command.unwrap() {
+            Command::Rebuild(a) => assert!(a.overrides().is_err()),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn install_requires_packages() {
+        assert!(Cli::try_parse_from(["port", "install"]).is_err());
+    }
+
+    #[test]
+    fn global_flags() {
+        let c = p(&["--no-tui", "--config", "/tmp/x.toml", "check"]);
+        assert!(c.no_tui);
+        assert_eq!(c.config.unwrap().to_str(), Some("/tmp/x.toml"));
+    }
+}

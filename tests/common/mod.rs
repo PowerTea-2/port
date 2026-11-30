@@ -1,0 +1,37 @@
+#![allow(dead_code)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+pub const EIX_XML: &str = r#"<?xml version="1.0"?>
+<eixdump version="2">
+<category name="app-editors">
+<package name="neovim"><description>Modern Vim-based text editor</description>
+<version id="0.10.0" keywords="~amd64" repository="gentoo"/></package>
+<package name="vim"><description>Highly configurable text editor</description>
+<version id="9.1.0" keywords="amd64" repository="gentoo"/></package>
+<package name="gvim"><description>Graphical Vim editor</description>
+<version id="9.1.0" keywords="amd64" repository="gentoo"/></package>
+</category>
+<category name="www-client">
+<package name="firefox"><description>Mozilla Firefox</description>
+<version id="130.0" keywords="amd64" repository="gentoo"/></package>
+</category>
+</eixdump>"#;
+
+/// A bin dir with a fake `eix` that prints the fixture (and records its arguments).
+pub fn fake_eix(dir: &Path) {
+    let fx = dir.join("fixture.xml");
+    std::fs::write(&fx, EIX_XML).unwrap();
+    write_script(
+        dir,
+        "eix",
+        &format!("echo \"$@\" >> '{}/eix.args'\n/bin/cat '{}'", dir.display(), fx.display()),
+    );
+}

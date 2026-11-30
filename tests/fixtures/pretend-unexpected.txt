@@ -1,0 +1,9 @@
+#@ portage: 3.0.65
+#@ command: LC_ALL=C emerge --pretend --verbose --oneshot --color=n --nospinner --reinstall-atoms media-libs/mesa:0 =media-libs/mesa-24.1.0:0::gentoo
+#@ origin: SYNTHETIC (hand-written to the documented output format; replace with a real capture)
+Calculating dependencies  ... done!
+[ebuild   R    ] media-libs/mesa-24.1.0:0::gentoo  USE="X" 0 KiB
+[ebuild     U  ] dev-libs/zzz-2.0:0::gentoo [1.0:0::gentoo] 0 KiB
+[ebuild  N     ] dev-libs/new-1.0:0::gentoo  0 KiB
+
+Total: 3 packages (1 new, 1 upgrade, 1 reinstall), Size of downloads: 0 KiB

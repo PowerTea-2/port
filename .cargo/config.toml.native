@@ -1,0 +1,4 @@
+# Local, non-redistributable build. Copy to .cargo/config.toml or use:
+#   RUSTFLAGS="-C target-cpu=native" cargo build --release
+[build]
+rustflags = ["-C", "target-cpu=native"]

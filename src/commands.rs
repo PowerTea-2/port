@@ -1,0 +1,1586 @@
+//! Command orchestration shared by the CLI and the interactive dashboard.
+use crate::backend::eix::{index_state, stale_hint};
+use crate::backend::optional::{package_for, require_tool};
+use crate::backend::{binpkg, vdb};
+use crate::cli::{VerifyArgs, AutounmaskArgs, BinpkgAction, BinpkgArgs, Cli, CleanArgs, Command, HistoryArgs, InfoArgs, RemoveArgs, SearchArgs, UpdateArgs};
+use crate::config::{BinpkgMode, Config};
+use crate::errors::PortError;
+use crate::resolver::eix::EixSource;
+use crate::resolver::selection::{Prompter, StdioPrompter};
+use crate::resolver::{gather, is_atom, resolve_all, PackageSource, ResolverOptions, SearchMode, VdbSource};
+use crate::runner::executor::Executor;
+use crate::runner::logging::{default_session_dir, SessionLog};
+use crate::runner::permissions::{effective_uid, require_root};
+use crate::runner::pty::{run_headless, run_relay};
+use crate::ui::{self, installation, menu::MenuItem, theme::Theme, UiMode};
+use crate::workflow::{self, autounmask, cleanup, history, install, journal, rebuild, remove, update, verify, CommandStep, RunMode, StepOutcome, StepRunner, Workflow};
+use anyhow::Result;
+use std::io::IsTerminal;
+
+pub struct Ctx {
+    pub cfg: Config,
+    pub exec: Executor,
+    pub euid: u32,
+    pub no_tui: bool,
+}
+
+impl Ctx {
+    pub fn new(cfg: Config, no_tui: bool) -> Self {
+        Self { cfg, exec: Executor::new(), euid: effective_uid(), no_tui }
+    }
+}
+
+pub struct RealRunner<'a> {
+    ctx: &'a Ctx,
+    prompter: StdioPrompter,
+    log: Option<SessionLog>,
+    theme: Theme,
+    mode: UiMode,
+    pub last_lines: Vec<String>,
+}
+
+impl<'a> RealRunner<'a> {
+    pub fn new(ctx: &'a Ctx, label: &str) -> Self {
+        let log = if ctx.cfg.output.save_session_logs {
+            SessionLog::create(&default_session_dir(), label, ctx.cfg.output.timestamps).ok()
+        } else {
+            None
+        };
+        Self {
+            ctx,
+            prompter: StdioPrompter,
+            log,
+            theme: load_theme(ctx),
+            mode: ui::detect_ui_mode(ctx.no_tui, ctx.cfg.ui.compact_install),
+            last_lines: Vec::new(),
+        }
+    }
+    pub fn log_path(&self) -> Option<String> {
+        self.log.as_ref().map(|l| l.path().display().to_string())
+    }
+}
+
+fn outcome_from(code: i32, declined: bool) -> StepOutcome {
+    if code == 0 {
+        StepOutcome::Success
+    } else if declined {
+        StepOutcome::Declined
+    } else {
+        StepOutcome::Failed(code)
+    }
+}
+
+impl StepRunner for RealRunner<'_> {
+    fn run_step(&mut self, step: &CommandStep) -> StepOutcome {
+        if let Some(l) = self.log.as_mut() {
+            l.note(&format!("step '{}': {} {}", step.name, step.program, step.arguments.join(" ")));
+        }
+        self.last_lines.clear();
+        let backups = self.backup_world_if_depclean(step);
+        let tuning = self.start_tuning(step);
+        let outcome = self.run_step_inner(step);
+        if let Some(t) = tuning {
+            self.finish_tuning(t, &outcome);
+        }
+        if let Some(b) = backups {
+            let missing: Vec<_> = b.iter().filter(|p| !p.exists()).collect();
+            if !missing.is_empty() {
+                eprintln!("port: WARNING: world backup vanished during depclean: {missing:?}");
+            }
+        }
+        outcome
+    }
+
+    fn capture(&mut self, program: &str, args: &[String]) -> Result<(i32, String), String> {
+        // PTY so Portage prints exactly what it would on a terminal; read-only commands only.
+        run_headless(&self.ctx.exec, program, args, &[], None)
+            .map(|r| (r.code, r.lines.join("\n")))
+            .map_err(|e| e.to_string())
+    }
+
+    fn confirm(&mut self, prompt: &str) -> bool {
+        matches!(
+            self.prompter.ask(&format!("{prompt} [y/N] ")),
+            Ok(Some(a)) if matches!(a.to_lowercase().as_str(), "y" | "yes")
+        )
+    }
+
+    fn show(&mut self, text: &str) {
+        println!("{text}");
+    }
+    fn tool_available(&self, program: &str) -> bool {
+        self.ctx.exec.which(program).is_some()
+    }
+    fn is_root(&self) -> bool {
+        self.ctx.euid == 0
+    }
+}
+
+impl RealRunner<'_> {
+    /// Before a real (non-pretend) depclean: copy world (and world_sets) and say how to restore.
+    fn backup_world_if_depclean(&mut self, step: &CommandStep) -> Option<Vec<std::path::PathBuf>> {
+        let is_depclean = step.program == "emerge" && step.arguments.iter().any(|a| a == "--depclean" || a == "-c") && !step.arguments.iter().any(|a| a == "--pretend" || a == "-p");
+        if !is_depclean {
+            return None;
+        }
+        let ts = crate::runner::logging::now_secs_pub();
+        match crate::workflow::clean_report::backup_world(&self.ctx.cfg.paths.world_file, ts) {
+            Ok(b) => {
+                for f in &b {
+                    println!("World backup: {}", f.display());
+                }
+                if let Some(first) = b.first() {
+                    println!("Restore with:  cp {} {}", first.display(), self.ctx.cfg.paths.world_file.display());
+                }
+                Some(b)
+            }
+            Err(e) => {
+                eprintln!("port: could not back up the world file ({e}); continuing is your decision at Portage's own prompt");
+                None
+            }
+        }
+    }
+
+    /// Opt-in (`[tuning] collect`): sample while a merging emerge launched by port runs.
+    fn start_tuning(&self, step: &CommandStep) -> Option<(crate::tune::Sampler, u64)> {
+        let merges = step.program == "emerge"
+            && !step.arguments.iter().any(|a| matches!(a.as_str(), "--pretend" | "-p" | "--depclean" | "-c" | "--unmerge" | "-C" | "--info" | "--version" | "--sync"));
+        (self.ctx.cfg.tuning.collect && merges).then(|| (crate::tune::Sampler::start("/proc".into()), crate::runner::logging::now_secs_pub()))
+    }
+
+    fn finish_tuning(&self, (sampler, start): (crate::tune::Sampler, u64), outcome: &StepOutcome) {
+        let (peaks, mut notes) = sampler.stop(); // the sampler ends as soon as emerge has exited
+        let end = crate::runner::logging::now_secs_pub();
+        let (proc, _) = crate::tune::read_proc(std::path::Path::new("/proc"));
+        let env = crate::backend::portageq::envvars(&self.ctx.exec, &["MAKEOPTS", "EMERGE_DEFAULT_OPTS", "PORTAGE_NICENESS"]);
+        let env = match env {
+            Ok(m) => m,
+            Err(e) => {
+                notes.push(format!("active settings unavailable: {e}"));
+                Default::default()
+            }
+        };
+        let (jobs, load) = crate::tune::parse_jobs(env.get("EMERGE_DEFAULT_OPTS").map(String::as_str).unwrap_or(""));
+        let log_tail = std::fs::read_to_string(&self.ctx.cfg.paths.emerge_log).unwrap_or_default();
+        let rec = crate::tune::RunRecord {
+            ts: start,
+            exit: match outcome { StepOutcome::Success => 0, StepOutcome::Failed(c) => *c, _ => 1 },
+            secs: end.saturating_sub(start),
+            makeopts: env.get("MAKEOPTS").cloned().unwrap_or_default(),
+            jobs,
+            load_limit: load,
+            niceness: env.get("PORTAGE_NICENESS").and_then(|n| n.parse().ok()),
+            cpus: crate::tune::cpu_count(),
+            ram_kb: proc.mem_total_kb.unwrap_or(0),
+            swap_kb: proc.swap_total_kb.unwrap_or(0),
+            peaks,
+            packages: crate::tune::packages_from_emerge_log(&log_tail, start, end),
+            oom_hint: crate::tune::looks_like_oom(&self.last_lines),
+            notes,
+        };
+        if let Err(e) = crate::tune::append_run(&tuning_path(self.ctx), &rec) {
+            eprintln!("warning: could not record tuning data: {e}");
+        }
+    }
+
+    fn run_step_inner(&mut self, step: &CommandStep) -> StepOutcome {
+        let compact = step.mode == RunMode::Progress && self.mode == UiMode::Compact;
+        if let (false, Some(n)) = (compact, &step.note) {
+            println!("{n}");
+        }
+        if compact {
+            match installation::run_progress(&self.ctx.exec, step, &self.ctx.cfg, &self.theme, self.log.as_mut()) {
+                Ok(r) => {
+                    println!("{}", r.summary);
+                    self.last_lines = r.lines;
+                    return r.outcome;
+                }
+                Err(e) if format!("{e:#}").contains("tui-init") => {
+                    eprintln!("port: compact interface unavailable ({e:#}); using plain output");
+                }
+                Err(e) => {
+                    eprintln!("port: {e:#}");
+                    return StepOutcome::Failed(1);
+                }
+            }
+        }
+        match run_relay(&self.ctx.exec, &step.program, &step.arguments, &step.env, self.log.as_mut()) {
+            Ok(r) => {
+                let o = outcome_from(r.code, r.declined);
+                self.last_lines = r.lines;
+                o
+            }
+            Err(e) => {
+                eprintln!("port: {e:#}");
+                StepOutcome::Failed(127)
+            }
+        }
+    }
+
+}
+
+pub fn run_workflow(ctx: &Ctx, wf: &Workflow) -> Result<i32> {
+    Ok(run_workflow_ex(ctx, wf)?.code)
+}
+
+pub struct WfResult {
+    pub code: i32,
+    /// Output of the last step (for reactive autounmask).
+    pub lines: Vec<String>,
+    pub log: Option<String>,
+    pub report: workflow::WorkflowReport,
+}
+
+pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
+    if dry_run() {
+        println!("Dry run: {} (nothing will be executed)", wf.name);
+        for (i, st) in wf.steps.iter().enumerate() {
+            println!("  {}. {}{}", i + 1, st.name, if st.requires_root { " [root]" } else { "" });
+            if let Some(pc) = &st.precheck {
+                println!("       preview: {} {}", pc.program, pc.arguments.join(" "));
+            }
+            println!("       run:     {} {}", st.program, st.arguments.join(" "));
+        }
+        return Ok(WfResult { code: 0, lines: Vec::new(), log: None, report: workflow::WorkflowReport { workflow: wf.name.clone(), steps: Vec::new() } });
+    }
+    let started = std::time::Instant::now();
+    let log_offset = std::fs::metadata(&ctx.cfg.paths.emerge_log).map(|m| m.len()).unwrap_or(0);
+    let mut runner = RealRunner::new(ctx, &wf.name);
+    let report = workflow::execute(wf, &mut runner)?;
+    after_run(ctx, wf, report.exit_code() == 0, started.elapsed().as_secs(), log_offset);
+    if wf.steps.len() > 1 || !report.complete() {
+        println!("\n{}", report.summary());
+    }
+    let log = runner.log_path();
+    if let Some(p) = &log {
+        println!("Session log: {p}");
+    }
+    Ok(WfResult { code: report.exit_code(), lines: std::mem::take(&mut runner.last_lines), log, report })
+}
+
+/// Runs a workflow; when it fails and Portage's own output asks for config changes
+/// (keyword/USE/license/mask), shows them, asks, applies, and retries. No extra probes.
+pub fn run_with_autounmask(ctx: &Ctx, build: &dyn Fn() -> Workflow, enabled: bool, p: &mut dyn Prompter) -> Result<WfResult> {
+    let mut rounds = 0;
+    loop {
+        let r = run_workflow_ex(ctx, &build())?;
+        if r.code == 0 || !enabled || !ctx.cfg.behavior.autounmask || rounds >= 4 {
+            return Ok(r);
+        }
+        let plans = autounmask::plan(&portage_dir(ctx), &autounmask::parse(&r.lines));
+        if plans.is_empty() {
+            return Ok(r);
+        }
+        p.say("\nPortage needs these configuration changes to proceed (nothing has been written yet):\n");
+        p.say(&autounmask::render(&plans));
+        p.say("They are added inside a marked block; undo any time with:  sudo port autounmask --revert");
+        let yes = p.ask("Apply these changes and retry? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"));
+        if !yes {
+            println!("Nothing was changed.");
+            return Ok(r);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        autounmask::apply(&plans, now).map_err(|e| anyhow::anyhow!("writing configuration: {e}"))?;
+        rounds += 1;
+    }
+}
+
+fn stale_warning(ctx: &Ctx) {
+    if ctx.exec.which("eix").is_some() {
+        let st = index_state(&ctx.cfg.paths.eix_cache, &ctx.cfg.paths.repos_dir);
+        if let Some(h) = stale_hint(&st) {
+            eprintln!("warning: {h}");
+        }
+    }
+}
+
+fn eix_ready(ctx: &Ctx) -> Result<(), PortError> {
+    if !ctx.cfg.resolver.use_eix {
+        return Err(PortError::Config(
+            "resolver.use_eix is false; pass category-qualified atoms or enable it".into(),
+        ));
+    }
+    require_tool(&ctx.exec, "eix", "Fuzzy package resolution requires it. Install it, or pass a category-qualified atom such as app-editors/neovim.")
+}
+
+fn resolve(ctx: &Ctx, queries: &[String], installed_only: bool, p: &mut dyn Prompter) -> Result<Vec<String>> {
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
+    if queries.iter().all(|q| is_atom(q)) {
+        return Ok(resolve_all(&VdbSource { installed: &installed }, &installed, queries, &opts, p)?);
+    }
+    if installed_only {
+        return Ok(resolve_all(&VdbSource { installed: &installed }, &installed, queries, &opts, p)?);
+    }
+    eix_ready(ctx)?;
+    stale_warning(ctx);
+    let src = EixSource { exec: &ctx.exec };
+    Ok(resolve_all(&src, &installed, queries, &opts, p)?)
+}
+
+pub fn cmd_update(ctx: &Ctx, a: &UpdateArgs) -> Result<i32> {
+    let opts = update::UpdateOptions { pretend: a.pretend, no_clean: a.no_clean, with_bdeps: a.with_bdeps, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode) };
+    let tools = update::Tools { emaint: ctx.exec.which("emaint").is_some() };
+    let wf = update::build(&ctx.cfg, &opts, &tools);
+    let code = run_workflow(ctx, &wf)?;
+    if code == 0 && !a.pretend && !dry_run() && ctx.cfg.preflight.enabled {
+        for l in post_update_checklist(ctx) {
+            println!("{l}");
+        }
+    }
+    Ok(code)
+}
+
+/// After a successful update: what still needs the user (same read-only checks as preflight, run
+/// once the transaction has exited), plus a kernel hint. Items that could not be checked are not claimed.
+pub fn post_update_checklist(ctx: &Ctx) -> Vec<String> {
+    use crate::preflight::{run_tasks, State, Task};
+    let facts = run_tasks(
+        &[Task::News, Task::PendingConfig, Task::PreservedLibs, Task::Glsa],
+        &ctx.cfg,
+        &ctx.exec,
+        std::time::Duration::from_secs(ctx.cfg.preflight.timeout_secs),
+    );
+    let mut out: Vec<String> = facts.iter().filter(|f| f.state == State::Attention).map(|f| format!("  - {}: {}", f.task.name(), f.detail)).collect();
+    let running = crate::workflow::clean_report::running_kernel();
+    let newest = std::fs::read_dir(&ctx.cfg.paths.src_dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_prefix("linux-").map(String::from)).max())
+        .ok()
+        .flatten();
+    if let Some(n) = newest.filter(|n| !running.is_empty() && *n != running && n.as_str() > running.as_str()) {
+        out.push(format!("  - Kernel: sources for {n} are installed but {running} is running: rebuild and reboot if you want the newer kernel"));
+    }
+    if out.is_empty() {
+        return vec!["\nAfter the update: nothing needs attention (checks that could not run are not counted).".into()];
+    }
+    out.insert(0, "\nAfter the update, still to do:".into());
+    out
+}
+
+pub fn cmd_install(ctx: &Ctx, packages: &[String], pretend: bool, no_autounmask: bool, binpkg: BinpkgMode, p: &mut dyn Prompter) -> Result<i32> {
+    if !pretend {
+        require_root(ctx.euid, "install", &format!("install {}", packages.join(" ")))?;
+    }
+    let atoms = match resolve(ctx, packages, false, p) {
+        Ok(a) => a,
+        Err(e) => match e.downcast_ref::<PortError>() {
+            Some(PortError::Cancelled) => {
+                println!("Cancelled; nothing was installed.");
+                return Ok(crate::exitcode::CANCELLED);
+            }
+            _ => return Err(e),
+        },
+    };
+    println!("Installing: {}", atoms.join(" "));
+    // Autounmask is reactive: it reads the output of the run that already failed,
+    // so a normal install costs no extra dependency calculation.
+    let wf = || install::build(&atoms, &ctx.cfg, pretend, binpkg);
+    Ok(run_with_autounmask(ctx, &wf, !pretend && !no_autounmask, p)?.code)
+}
+
+pub fn cmd_remove(ctx: &Ctx, a: &RemoveArgs, p: &mut dyn Prompter) -> Result<i32> {
+    require_root(ctx.euid, "remove", &format!("remove {}", a.packages.join(" ")))?;
+    let atoms = match resolve(ctx, &a.packages, true, p) {
+        Ok(x) => x,
+        Err(e) => match e.downcast_ref::<PortError>() {
+            Some(PortError::Cancelled) => {
+                println!("Cancelled; nothing was removed.");
+                return Ok(crate::exitcode::CANCELLED);
+            }
+            _ => return Err(e),
+        },
+    };
+    run_workflow(ctx, &remove::build(&atoms, &ctx.cfg, a.deselect_only))
+}
+
+pub fn cmd_search(ctx: &Ctx, a: &SearchArgs) -> Result<i32> {
+    eix_ready(ctx)?;
+    stale_warning(ctx);
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let src = EixSource { exec: &ctx.exec };
+    let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
+    let ranked = if is_atom(&a.query) {
+        let mut c = src.search(&a.query, SearchMode::Atom)?;
+        crate::resolver::fill_installed(&mut c, &installed);
+        c.into_iter()
+            .map(|candidate| crate::resolver::matching::Ranked { candidate, kind: crate::resolver::matching::MatchKind::Exact, score: 100 })
+            .collect()
+    } else {
+        gather(&src, &installed, &a.query, &opts)?
+    };
+    if ranked.is_empty() {
+        println!("No packages match '{}'.", a.query);
+        return Ok(1);
+    }
+    println!("{} result(s) for '{}'{}\n", ranked.len(), a.query, if ranked.len() > a.limit { format!(" (showing {})", a.limit) } else { String::new() });
+    for r in ranked.iter().take(a.limit) {
+        let c = &r.candidate;
+        let ver = c.best_version().map(|v| v.id.clone()).unwrap_or_else(|| "-".into());
+        println!("  {} {:<34} {:<12} {}", if c.is_installed() { "✓" } else { " " }, c.atom(), ver, c.description);
+    }
+    println!("\n  ✓ = installed. Details: port info <category/package>");
+    Ok(0)
+}
+
+pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let atom = if is_atom(&a.package) {
+        a.package.clone()
+    } else {
+        resolve(ctx, std::slice::from_ref(&a.package), false, p)?.remove(0)
+    };
+    let plain = atom.trim_start_matches(|c: char| "=<>~!".contains(c));
+    let plain = plain.split(|c| c == ':' || c == '[').next().unwrap_or(plain);
+    let (cat, name) = plain.split_once('/').unwrap_or(("", plain));
+    let key = match vdb::split_pf(name) {
+        Some((pn, _)) if atom.starts_with(|c: char| "=~<>".contains(c)) => format!("{cat}/{pn}"),
+        _ => format!("{cat}/{name}"),
+    };
+    println!("{atom}");
+    if ctx.exec.which("eix").is_some() {
+        let src = EixSource { exec: &ctx.exec };
+        if let Ok(mut found) = src.search(&key, SearchMode::Atom) {
+            crate::resolver::fill_installed(&mut found, &installed);
+            if let Some(c) = found.first() {
+                if !c.description.is_empty() {
+                    println!("  Description: {}", c.description);
+                }
+                if !c.homepage.is_empty() {
+                    println!("  Homepage:    {}", c.homepage);
+                }
+                println!("  Status:      {}", c.status());
+                println!("  Installed:   {}", if c.installed.is_empty() { "no".to_string() } else { c.installed.join(", ") });
+                println!("  Available:");
+                for v in &c.versions {
+                    println!("    {:<14} {:<10} {}", v.id, v.repository, v.keywords);
+                }
+            } else {
+                println!("  (not found in the eix index; it may be installed from a removed repository)");
+            }
+        }
+    } else {
+        let iv = vdb::versions_of(&installed, &key);
+        println!("  Installed: {}", if iv.is_empty() { "no".into() } else { iv.join(", ") });
+        println!("  (install app-portage/eix for repository details)");
+    }
+    let mut wanted: Vec<(&str, &str)> = Vec::new();
+    if a.deps { wanted.push(("Dependencies", "depgraph")); }
+    if a.rdeps { wanted.push(("Reverse dependencies", "depends")); }
+    if a.uses { wanted.push(("USE flags", "uses")); }
+    if a.files { wanted.push(("Installed files", "files")); }
+    if wanted.is_empty() {
+        println!("\n  More: port info {} --deps --rdeps --uses --files", a.package);
+        return Ok(0);
+    }
+    require_tool(&ctx.exec, "equery", "It provides dependency, USE and file information.")?;
+    for (title, sub) in wanted {
+        println!("\n── {title} ──");
+        ctx.exec.run_inherit("equery", &[sub.to_string(), atom.clone()])?;
+    }
+    Ok(0)
+}
+
+pub fn cmd_history(ctx: &Ctx, a: &HistoryArgs) -> Result<i32> {
+    if !a.native && ctx.exec.which("emlop").is_some() {
+        let r = ctx.exec.capture("emlop", &["log".into()])?;
+        if r.outcome.success() {
+            let lines: Vec<&str> = r.stdout.lines().collect();
+            for l in &lines[lines.len().saturating_sub(a.limit)..] {
+                println!("{l}");
+            }
+            print_journal(ctx, a.limit);
+            return Ok(0);
+        }
+        eprintln!("emlop failed; falling back to {}", ctx.cfg.paths.emerge_log.display());
+    }
+    match std::fs::read_to_string(&ctx.cfg.paths.emerge_log) {
+        Ok(text) => print!("{}", history::render(&history::parse(&text), a.limit)),
+        Err(e) => eprintln!("note: cannot read {}: {e}", ctx.cfg.paths.emerge_log.display()),
+    }
+    print_journal(ctx, a.limit);
+    Ok(0)
+}
+
+pub fn cmd_check(ctx: &Ctx, full: bool) -> Result<i32> {
+    let f = workflow::check::run(&ctx.cfg, &ctx.exec, ctx.euid, full);
+    let code = workflow::check::exit_code(&f);
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&crate::jsonout::findings(&f, code));
+    } else {
+        println!("{}", workflow::check::render(&f));
+    }
+    Ok(code)
+}
+
+pub fn cmd_clean(ctx: &Ctx, a: &CleanArgs) -> Result<i32> {
+    if a.report {
+        let cats = crate::workflow::clean_report::gather(&ctx.cfg, crate::workflow::clean_report::emerge_active(), &crate::workflow::clean_report::running_kernel());
+        if crate::jsonout::on() {
+            crate::jsonout::emit(&crate::jsonout::clean_report(&cats));
+        } else {
+            print!("{}", crate::workflow::clean_report::render(&cats));
+        }
+        return Ok(0);
+    }
+    if a.logs {
+        return cmd_clean_logs(ctx, &mut StdioPrompter);
+    }
+    let wf = if a.distfiles {
+        cleanup::distfiles(&ctx.cfg)
+    } else if a.binpkgs {
+        cleanup::binpkgs(&ctx.cfg)
+    } else if a.preserved {
+        cleanup::preserved_rebuild(&ctx.cfg)
+    } else {
+        cleanup::depclean(&ctx.cfg)
+    };
+    run_workflow(ctx, &wf)
+}
+
+/// Tier 1: lists the exact files, then deletes only those after confirmation.
+pub fn cmd_clean_logs(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
+    use crate::workflow::clean_report as cr;
+    require_root(ctx.euid, "clean --logs", "clean --logs")?;
+    if cr::emerge_active() {
+        return Err(PortError::Precondition("emerge is running; build logs are in use. Try again when it has finished".into()).into());
+    }
+    let files = cr::log_files(&ctx.cfg.paths.log_dir);
+    if files.is_empty() {
+        println!("No build logs or elogs to remove.");
+        return Ok(0);
+    }
+    let mut total = 0;
+    for f in &files {
+        let b = cr::allocated_bytes(f);
+        total += b;
+        println!("  {:>10}  {}", cr::human(b), f.display());
+    }
+    println!("{} file(s), {} allocated. emerge.log is never touched.", files.len(), cr::human(total));
+    if dry_run() {
+        println!("Dry run: nothing was deleted.");
+        return Ok(0);
+    }
+    let yes = p.ask("Delete exactly these files? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"));
+    if !yes {
+        println!("Cancelled; nothing was deleted.");
+        return Ok(crate::exitcode::CANCELLED);
+    }
+    let (ok, errs) = cr::delete_listed(&files);
+    for e in &errs {
+        eprintln!("port: {e}");
+    }
+    println!("Deleted {ok} file(s).");
+    Ok(if errs.is_empty() { 0 } else { 1 })
+}
+
+pub fn cmd_sync(ctx: &Ctx) -> Result<i32> {
+    let mut cfg = ctx.cfg.clone();
+    cfg.update.sync = true;
+    let tools = update::Tools { emaint: ctx.exec.which("emaint").is_some() };
+    let mut wf = update::build(&cfg, &update::UpdateOptions::default(), &tools);
+    wf.name = "Sync".into();
+    wf.invocation = "sync".into();
+    wf.steps.retain(|s| s.name == update::SYNC || s.name == update::EIX);
+    run_workflow(ctx, &wf)
+}
+
+pub fn cmd_raw_emerge(ctx: &Ctx, args: &[String]) -> Result<i32> {
+    cmd_raw_emerge_with(ctx, args, &mut StdioPrompter)
+}
+
+/// Passthrough with a safety look first: notes and warnings go to stderr; dangerous combinations
+/// need a typed `yes` (and are refused when there is no one to answer).
+pub fn cmd_raw_emerge_with(ctx: &Ctx, args: &[String], p: &mut dyn Prompter) -> Result<i32> {
+    require_tool(&ctx.exec, "emerge", "Portage is required.")?;
+    let a = crate::emerge_guard::assess(args, ctx.cfg.behavior.auto_ask);
+    for n in &a.notes {
+        eprintln!("port: note: {n}");
+    }
+    for w in &a.warnings {
+        eprintln!("port: WARNING: {w}");
+    }
+    if a.needs_typed_yes {
+        let ok = p.ask("Type 'yes' to run this anyway: ").ok().flatten().map_or(false, |x| x.trim() == "yes");
+        if !ok {
+            eprintln!("Cancelled; emerge was not started.");
+            return Ok(crate::exitcode::CANCELLED);
+        }
+    }
+    if dry_run() {
+        println!("Dry run: would execute: emerge {}", a.args.join(" "));
+        return Ok(0);
+    }
+    Ok(ctx.exec.run_inherit("emerge", &a.args)?.code())
+}
+
+pub fn cmd_belongs(ctx: &Ctx, path: &str) -> Result<i32> {
+    require_tool(&ctx.exec, "equery", &format!("Install {}.", package_for("equery")))?;
+    Ok(ctx.exec.run_inherit("equery", &["belongs".into(), path.into()])?.code())
+}
+
+pub fn cmd_binpkg(ctx: &Ctx, a: &BinpkgAction) -> Result<i32> {
+    match a {
+        BinpkgAction::Status => {
+            print!("{}", binpkg::gather(&ctx.cfg, &ctx.exec).render());
+            Ok(0)
+        }
+    }
+}
+
+pub fn cmd_config(ctx: &Ctx, explicit: Option<&std::path::Path>) -> Result<i32> {
+    let path = explicit.map(|p| p.to_path_buf()).or_else(Config::default_path);
+    println!("# config file: {}", path.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into()));
+    println!("{}", ctx.cfg.to_toml_like());
+    Ok(0)
+}
+
+fn words(p: &mut dyn Prompter, q: &str) -> Vec<String> {
+    p.ask(q).ok().flatten().unwrap_or_default().split_whitespace().map(String::from).collect()
+}
+
+pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: BinpkgMode) -> Result<i32> {
+    match item {
+        MenuItem::Update => cmd_update(ctx, &UpdateArgs { bin: BinpkgArgs { binpkg: Some(bin), binpkg_only: None }, ..Default::default() }),
+        MenuItem::Install => {
+            let w = words(p, "Packages to install (names or atoms): ");
+            if w.is_empty() { return Ok(0); }
+            cmd_install(ctx, &w, false, false, bin, p)
+        }
+        MenuItem::Remove => {
+            let w = words(p, "Packages to remove: ");
+            if w.is_empty() { return Ok(0); }
+            cmd_remove(ctx, &RemoveArgs { packages: w, deselect_only: false }, p)
+        }
+        MenuItem::Search => {
+            let w = words(p, "Search query: ");
+            match w.first() {
+                Some(q) => cmd_search(ctx, &SearchArgs { query: q.clone(), limit: 25 }),
+                None => Ok(0),
+            }
+        }
+        MenuItem::Inspect => {
+            let w = words(p, "Package to inspect: ");
+            match w.first() {
+                Some(q) => cmd_info(ctx, &InfoArgs { package: q.clone(), deps: false, rdeps: false, uses: false, files: false }, p),
+                None => Ok(0),
+            }
+        }
+        MenuItem::History => cmd_history(ctx, &HistoryArgs { limit: 20, native: false }),
+        MenuItem::Maintenance => {
+            p.say("System maintenance:\n  1. Dependency cleanup\n  2. Preserved library rebuild\n  3. Clean distfiles\n  4. Health checks\n  5. Sync repositories\n  6. Rebuild an installed package (choose compiler flags)");
+            let sel = p.ask("Select (e.g. 1 or 1,4): ")?.unwrap_or_default();
+            let ix = crate::resolver::selection::parse_selection(&sel, 6, false)?;
+            let mut last = 0;
+            for i in ix {
+                last = match i {
+                    1 => cmd_clean(ctx, &CleanArgs::default())?,
+                    2 => cmd_clean(ctx, &CleanArgs { preserved: true, ..Default::default() })?,
+                    3 => cmd_clean(ctx, &CleanArgs { distfiles: true, ..Default::default() })?,
+                    4 => cmd_check(ctx, false)?,
+                    6 => {
+                        let w = words(p, "Installed package to rebuild: ");
+                        match w.first() {
+                            Some(q) => cmd_rebuild(ctx, q, Vec::new(), p)?,
+                            None => 0,
+                        }
+                    }
+                    _ => cmd_sync(ctx)?,
+                };
+                if last != 0 && ctx.cfg.behavior.stop_on_failure { break; }
+            }
+            Ok(last)
+        }
+        MenuItem::RawEmerge => {
+            let w = words(p, "emerge arguments: ");
+            cmd_raw_emerge(ctx, &w)
+        }
+        MenuItem::Exit => Ok(0),
+    }
+}
+
+fn run_dashboard(ctx: &Ctx) -> Result<i32> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!("port: the interactive interface needs a terminal. See `port --help` for direct commands.");
+        return Ok(2);
+    }
+    crate::timing::mark("dashboard start");
+    // Checks run in the background: the screen appears immediately and fills in as results arrive.
+    let mut feed = if ctx.cfg.preflight.enabled && !ctx.no_tui {
+        let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+        let (rx, expected) = crate::preflight::spawn_all(&ctx.cfg, &ctx.exec, std::time::Duration::from_secs(ctx.cfg.preflight.timeout_secs), state);
+        let c = ctx.cfg.clone();
+        let (euid, no_tui) = (ctx.euid, ctx.no_tui);
+        Some(ui::app::Feed {
+            rx,
+            expected,
+            banner: Box::new(move |facts| larry_banner_for(&c, euid, no_tui, facts)),
+        })
+    } else {
+        None
+    };
+    let banner = larry_banner(ctx, &[]);
+    let theme = load_theme(ctx);
+    let mut p = StdioPrompter;
+    let mut bin = ctx.cfg.binpkg.mode;
+    loop {
+        let Some(items) = ui::app::pick_actions(&theme, &mut bin, banner.clone(), ctx.cfg.interface.mouse, feed.take(), ctx.euid != 0 && ctx.cfg.behavior.elevation != crate::config::Elevation::None)? else { return Ok(0) };
+        if ctx.euid != 0 && items.iter().any(|i| i.needs_root()) {
+            // Needs root: re-run this queue through sudo/doas on this terminal. The tool asks for the
+            // password itself; afterwards we are back here.
+            elevate_queue(ctx, &items, bin);
+        } else {
+            run_items(ctx, &items, &mut p, bin);
+        }
+        match p.ask("\nPress Enter to return to the menu (q to quit): ")? {
+            Some(a) if a.trim().eq_ignore_ascii_case("q") => return Ok(0),
+            None => return Ok(0),
+            _ => {}
+        }
+    }
+}
+
+/// Global `--dry-run`: resolve and preview, print the plan, change nothing, exit 0.
+pub static DRY_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn dry_run() -> bool {
+    DRY_RUN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
+    DRY_RUN.store(cli.dry_run, std::sync::atomic::Ordering::SeqCst);
+    crate::jsonout::JSON.store(cli.json, std::sync::atomic::Ordering::SeqCst);
+    let mut p = StdioPrompter;
+    match cli.command {
+        None => run_dashboard(ctx),
+        Some(Command::Update(a)) => cmd_update(ctx, &a),
+        Some(Command::Emerge(a)) => cmd_install(ctx, &a.packages, a.pretend, a.no_autounmask, a.bin.resolve(ctx.cfg.binpkg.mode), &mut p),
+        Some(Command::Remove(a)) => cmd_remove(ctx, &a, &mut p),
+        Some(Command::Search(a)) => cmd_search(ctx, &a),
+        Some(Command::Info(a)) => cmd_info(ctx, &a, &mut p),
+        Some(Command::History(a)) => cmd_history(ctx, &a),
+        Some(Command::Check(a)) => cmd_check(ctx, a.full),
+        Some(Command::Clean(a)) => cmd_clean(ctx, &a),
+        Some(Command::Sync) => cmd_sync(ctx),
+        Some(Command::RawEmerge { args }) => cmd_raw_emerge(ctx, &args),
+        Some(Command::Belongs { path }) => cmd_belongs(ctx, &path),
+        Some(Command::Autounmask(a)) => cmd_autounmask(ctx, &a, &mut p),
+        Some(Command::Rebuild(a)) => cmd_rebuild_opts(ctx, &a.package, a.overrides()?, a.trust_global, &mut p),
+        Some(Command::Verify(a)) => cmd_verify(ctx, &a),
+        Some(Command::Binpkg { action }) => cmd_binpkg(ctx, &action),
+        Some(Command::Config { action: None }) => cmd_config(ctx, cli.config.as_deref()),
+        Some(Command::Config { action: Some(crate::cli::ConfigAction::Schema) }) => {
+            crate::jsonout::emit(&crate::extras::config_schema());
+            Ok(0)
+        }
+        Some(Command::Config { action: Some(crate::cli::ConfigAction::Check { file }) }) => crate::extras::cmd_config_check(file.as_deref().or(cli.config.as_deref())),
+        Some(Command::Stats) => crate::extras::cmd_stats(ctx),
+        Some(Command::Doctor) => crate::extras::cmd_doctor(ctx),
+        Some(Command::Edit { file }) => crate::extras::cmd_edit(ctx, &file),
+        Some(Command::Security) => crate::extras::cmd_security(ctx),
+        Some(Command::Moo) => crate::extras::cmd_moo(),
+        Some(Command::Tip) => crate::extras::cmd_tip(),
+        Some(Command::Completions { shell }) => {
+            let mut c = <crate::cli::Cli as clap::CommandFactory>::command();
+            clap_complete::generate(shell, &mut c, "port", &mut std::io::stdout());
+            Ok(0)
+        }
+        Some(Command::Man) => {
+            let c = <crate::cli::Cli as clap::CommandFactory>::command();
+            clap_mangen::Man::new(c).render(&mut std::io::stdout())?;
+            Ok(0)
+        }
+        Some(Command::Queue(a)) => {
+            let mut items = Vec::new();
+            for id in a.items.split(',') {
+                items.push(ui::menu::MenuItem::from_id(id.trim()).ok_or_else(|| PortError::Selection(format!("unknown action '{id}'")))?);
+            }
+            if items.contains(&ui::menu::MenuItem::Exit) {
+                return Err(PortError::Selection("exit cannot be queued".into()).into());
+            }
+            if items.iter().any(|i| i.needs_root()) {
+                crate::runner::permissions::require_root(ctx.euid, "queue", &format!("queue {}", a.items))?;
+            }
+            run_items(ctx, &items, &mut p, a.binpkg);
+            Ok(0)
+        }
+        Some(Command::World) => cmd_world(ctx),
+        Some(Command::Tune(a)) => cmd_tune(ctx, &a),
+        Some(Command::Why { atom }) => cmd_why(ctx, &atom),
+        Some(Command::News) => cmd_news(ctx),
+        Some(Command::Debug { action: crate::cli::DebugAction::Vdb { package } }) => cmd_debug_vdb(ctx, &package),
+    }
+}
+
+
+fn portage_dir(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.cfg.paths.etc_dir.join("portage")
+}
+
+/// Asks Portage what it would need (read-only), shows the exact config lines, and applies
+/// them only after confirmation. Returns false when the user declines or nothing can proceed.
+pub fn ensure_unmasked(ctx: &Ctx, atoms: &[String], p: &mut dyn Prompter) -> Result<bool> {
+    require_tool(&ctx.exec, "emerge", "Portage is required.")?;
+    let pd = portage_dir(ctx);
+    for _round in 0..5 {
+        let r = run_headless(&ctx.exec, "emerge", &autounmask::preview_args(atoms), &[], None)?;
+        let changes = autounmask::parse(&r.lines);
+        if changes.is_empty() {
+            return Ok(true);
+        }
+        let plans = autounmask::plan(&pd, &changes);
+        if plans.is_empty() {
+            p.say("Portage still reports needed changes, but they are already present in your config. Not changing anything.");
+            return Ok(true);
+        }
+        p.say("Portage needs these configuration changes to proceed (nothing has been written yet):\n");
+        p.say(&autounmask::render(&plans));
+        p.say("They are added inside a marked block; undo any time with:  sudo port autounmask --revert");
+        let yes = p.ask("Apply these changes? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"));
+        if !yes {
+            return Ok(false);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        autounmask::apply(&plans, now).map_err(|e| anyhow::anyhow!("writing configuration: {e}"))?;
+        p.say("Applied. Re-checking...");
+    }
+    Ok(true)
+}
+
+pub fn cmd_autounmask(ctx: &Ctx, a: &AutounmaskArgs, p: &mut dyn Prompter) -> Result<i32> {
+    require_root(ctx.euid, "autounmask", &if a.revert { "autounmask --revert".into() } else { format!("autounmask {}", a.packages.join(" ")) })?;
+    let pd = portage_dir(ctx);
+    if a.revert {
+        let found = autounmask::find_blocks(&pd);
+        if found.is_empty() {
+            println!("No port autounmask blocks found under {}.", pd.display());
+            return Ok(0);
+        }
+        for (f, n) in &found {
+            println!("  {} ({} block{})", f.display(), n, if *n == 1 { "" } else { "s" });
+        }
+        let yes = p.ask("Remove these blocks? [y/N] ")?.map_or(false, |x| matches!(x.to_lowercase().as_str(), "y" | "yes"));
+        if !yes {
+            return Ok(1);
+        }
+        autounmask::revert(&pd)?;
+        println!("Reverted.");
+        return Ok(0);
+    }
+    if a.packages.is_empty() {
+        anyhow::bail!("give packages to check, or use --revert");
+    }
+    let atoms = resolve(ctx, &a.packages, false, p)?;
+    Ok(if ensure_unmasked(ctx, &atoms, p)? {
+        println!("No further configuration changes are needed for: {}", atoms.join(" "));
+        0
+    } else {
+        println!("Declined; nothing was changed.");
+        1
+    })
+}
+
+/// Journal locations: the primary (written) first, then the legacy per-user directory (read only).
+fn journal_files(ctx: &Ctx) -> Vec<std::path::PathBuf> {
+    match &ctx.cfg.paths.state_dir {
+        Some(d) => vec![journal::path_in(d)],
+        None => vec![
+            journal::path_in(std::path::Path::new(crate::runner::logging::SYSTEM_STATE_DIR)),
+            journal::path_in(&crate::runner::logging::default_state_dir()),
+        ],
+    }
+}
+
+fn journal_load(ctx: &Ctx) -> Vec<journal::Record> {
+    journal::load_all(&journal_files(ctx))
+}
+
+/// Writes to the primary journal; falls back to the legacy one if that is not writable.
+fn journal_write(ctx: &Ctx, r: &journal::Record) -> std::io::Result<std::path::PathBuf> {
+    let mut last = None;
+    for p in journal_files(ctx) {
+        match journal::append_with_limit(&p, r, ctx.cfg.history.max_bytes) {
+            Ok(()) => return Ok(p),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no journal location")))
+}
+
+fn print_journal(ctx: &Ctx, limit: usize) {
+    let recs = journal_load(ctx);
+    if !recs.is_empty() {
+        println!("\n{}", journal::render(&recs, limit));
+    }
+}
+
+fn pick_one<T: Clone>(p: &mut dyn Prompter, title: &str, labels: &[String], items: &[T]) -> Result<T> {
+    p.say(&format!("{title}\n"));
+    for (i, l) in labels.iter().enumerate() {
+        p.say(&format!("  {:>2}. {l}", i + 1));
+    }
+    loop {
+        let Some(a) = p.ask("Select one (q to cancel):\n> ")? else { return Err(PortError::Cancelled.into()) };
+        if matches!(a.trim(), "" | "q" | "Q") {
+            return Err(PortError::Cancelled.into());
+        }
+        match crate::resolver::selection::parse_selection(&a, items.len(), false) {
+            Ok(ix) if ix.len() == 1 => return Ok(items[ix[0] - 1].clone()),
+            Ok(_) => p.say("Choose exactly one."),
+            Err(e) => p.say(&e.to_string()),
+        }
+    }
+}
+
+/// Finds exactly one installed instance (version + slot + repo); never picks arbitrarily.
+pub fn select_target(ctx: &Ctx, installed: &[vdb::InstalledPkg], query: &str, p: &mut dyn Prompter) -> Result<rebuild::Target> {
+    let mut q = rebuild::parse_query(query);
+    if !is_atom(query) {
+        let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
+        let atoms = resolve_all(&VdbSource { installed }, installed, &[query.to_string()], &opts, p)?;
+        if atoms.len() != 1 {
+            anyhow::bail!("select exactly one installed package");
+        }
+        q = rebuild::parse_query(&atoms[0]);
+    }
+    let found = rebuild::matching_instances(installed, &q);
+    match found.len() {
+        0 => return Err(PortError::Precondition(format!("{} is not installed (port rebuild only works on installed packages)", q.cat_pn)).into()),
+        1 => Ok(found.into_iter().next().unwrap()),
+        _ => {
+            let labels: Vec<String> = found.iter().map(|t| t.label()).collect();
+            pick_one(p, &format!("Several installed instances of {} match; choose one (or give a more specific atom):", q.cat_pn), &labels, &found)
+        }
+    }
+}
+
+/// `overrides`: Some(non-empty) from flags; empty => interactive chooser.
+pub fn cmd_rebuild(ctx: &Ctx, package: &str, overrides: Vec<rebuild::Override>, p: &mut dyn Prompter) -> Result<i32> {
+    cmd_rebuild_opts(ctx, package, overrides, false, p)
+}
+
+/// `trust_global`: allow append mode to use the global flag value even when a package.env
+/// override for the target exists and its effective value cannot be read.
+pub fn cmd_rebuild_opts(ctx: &Ctx, package: &str, overrides: Vec<rebuild::Override>, trust_global: bool, p: &mut dyn Prompter) -> Result<i32> {
+    require_root(ctx.euid, "rebuild", &format!("rebuild {package}"))?;
+    require_tool(&ctx.exec, "emerge", "Portage is required.")?;
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let target = match select_target(ctx, &installed, package, p) {
+        Ok(t) => t,
+        Err(e) if matches!(e.downcast_ref::<PortError>(), Some(PortError::Cancelled)) => {
+            println!("Cancelled; nothing was changed.");
+            return Ok(crate::exitcode::CANCELLED);
+        }
+        Err(e) => return Err(e),
+    };
+    let overrides = if overrides.is_empty() {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            anyhow::bail!("no flags given and no terminal for the interactive chooser; pass e.g. --cflags \"-O3\" or --append-cflags \"-flto\"");
+        }
+        let tc = crate::backend::portageq::probe(&ctx.exec);
+        match ui::flags::run_wizard(&load_theme(ctx), &tc, &target.label())? {
+            Some(c) => c.overrides(&tc),
+            None => {
+                println!("Cancelled; nothing was changed.");
+                return Ok(crate::exitcode::CANCELLED);
+            }
+        }
+    } else {
+        overrides
+    };
+    // The exact installed version must still exist; never substitute another one.
+    // Use the most specific atom Portage itself confirms for exactly this version.
+    let target = {
+        let mut chosen: Option<rebuild::Target> = None;
+        let mut tried: Vec<String> = Vec::new();
+        for t in target.atom_candidates() {
+            match crate::backend::portageq::best_visible(&ctx.exec, &t.atom()) {
+                Ok(Some(cpv)) if cpv.split(':').next().map(str::trim) == Some(target.cpv().as_str()) => {
+                    chosen = Some(t);
+                    break;
+                }
+                Ok(Some(other)) => tried.push(format!("{} -> {}", t.atom(), other.trim())),
+                Ok(None) => tried.push(format!("{} -> no visible ebuild", t.atom())),
+                Err(_) => {
+                    chosen = Some(target.clone()); // portageq unavailable: let emerge decide
+                    break;
+                }
+            }
+        }
+        match chosen {
+            Some(t) => t,
+            None => return Err(PortError::Precondition(format!(
+                "Portage has no visible ebuild for exactly {} (removed from the repository, or masked/not keyworded). port will not rebuild a different version.\n  checked by portageq best_visible:\n    {}\nIf it is only masked, try: sudo port autounmask '={}'",
+                target.cpv(),
+                tried.join("\n    "),
+                target.cpv()
+            )).into()),
+        }
+    };
+    let etc_portage = ctx.cfg.paths.etc_dir.join("portage");
+    let eff = rebuild::compute_effective(&overrides, &|v| {
+        crate::backend::effective::effective_value(&ctx.exec, &etc_portage, &target.cat_pn, &target.atom(), v, trust_global)
+    })?;
+    let mut policy = rebuild::source_policy(crate::backend::portageq::envvar(&ctx.exec, "EMERGE_DEFAULT_OPTS"));
+    if let Some(b) = crate::preflight::free_bytes(&ctx.cfg.paths.portage_tmpdir) {
+        if b < crate::preflight::LOW_DISK_BYTES {
+            eprintln!("port: WARNING: only {} free in {}; large packages can fail mid-build", crate::workflow::clean_report::human(b), ctx.cfg.paths.portage_tmpdir.display());
+        }
+    }
+    // One genuine safety review: `emerge --pretend` with the exact same arguments. If Portage has
+    // no ebuild for the fully qualified atom, the same version is tried less qualified (never another version).
+    if let Ok(v) = ctx.exec.capture_env("emerge", &["--version".into()], &[("LC_ALL".into(), "C".into())]) {
+        crate::workflow::preview::warn_once(&v.stdout);
+    }
+    let mut target = target;
+    let mut pretend_out = None;
+    let cands = target.atom_candidates();
+    // Variant A: explicit --usepkg=n-style flags. Variant B (only if A is rejected): without them.
+    let mut variants = vec![policy.clone()];
+    let mut b = policy.clone();
+    b.omit_source_flags = true;
+    variants.push(b);
+    let mut last_fail: Vec<String> = Vec::new();
+    'variants: for (vi, var) in variants.iter().enumerate() {
+        for (i, cand) in cands.iter().enumerate() {
+            let argv = rebuild::pretend_args(cand, var);
+            let r = ctx
+                .exec
+                .capture_env("emerge", &argv, &[("LC_ALL".into(), "C".into())])
+                .map_err(|e| PortError::Precondition(format!("emerge --pretend could not run: {e}")))?;
+            let raw = format!("{}{}", r.stdout, r.stderr);
+            if r.outcome.success() {
+                if vi == 1 {
+                    println!("note: Portage rejected the explicit --usepkg=n/--usepkgonly=n/--getbinpkg=n/--getbinpkgonly=n/--buildpkg=n flags here; using the plain source-build variant (FEATURES=-buildpkg keeps this build out of PKGDIR).");
+                }
+                policy = var.clone();
+                target = cand.clone();
+                pretend_out = Some(r.stdout);
+                break 'variants;
+            }
+            if raw.contains("no ebuilds to satisfy") {
+                last_fail.push(format!("emerge {}", argv.join(" ")));
+                if i + 1 < cands.len() {
+                    continue; // same version, less qualified atom
+                }
+                if vi + 1 < variants.len() {
+                    continue 'variants; // same atoms, fewer flags
+                }
+            }
+            println!("{raw}");
+            return Err(PortError::Precondition(format!(
+                "emerge --pretend failed (exit {}); nothing was changed.\n  last command: emerge {}\n  tried atoms: {}\n  commands that Portage rejected:\n    {}\n  next step: run `emerge -pv {}` by hand; if that also says there is no ebuild, the installed version is no longer visible in your tree (masked, removed or not keyworded)",
+                r.outcome.code(),
+                argv.join(" "),
+                cands.iter().map(|c| c.atom()).collect::<Vec<_>>().join(" , "),
+                last_fail.join("\n    "),
+                cands[cands.len() - 1].atom()
+            )).into());
+        }
+    }
+    let pretend_stdout = pretend_out.unwrap_or_default();
+    let plan = match crate::workflow::preview::parse(&pretend_stdout) {
+        Ok(pl) => pl,
+        Err(e) => {
+            println!("{}", e.raw);
+            return Err(PortError::Parse(format!("{e}; the raw output is shown above; nothing was changed")).into());
+        }
+    };
+    let buckets = crate::workflow::preview::bucket(&plan, &target.cat_pn);
+    let argv = rebuild::emerge_args(&target, ctx.cfg.output.quiet_build, &policy);
+    println!("{}", rebuild::preview(package, &target, &eff, &policy, &argv));
+    {
+        // plain-language notes: which duplicate flag wins, risky choices, and Rust/Go packages
+        let mut notes: std::collections::BTreeMap<String, Vec<&str>> = std::collections::BTreeMap::new();
+        for e in &eff {
+            for n in rebuild::flag_notes(&e.value) {
+                notes.entry(n).or_default().push(e.var.name());
+            }
+        }
+        for (n, vars) in &notes {
+            println!("  note ({}): {n}", vars.join(", "));
+        }
+        let (cat, pn) = target.cat_pn.split_once('/').unwrap_or(("", &target.cat_pn));
+        let inherited = std::fs::read_to_string(vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &target.version).join("INHERITED")).unwrap_or_default();
+        if let Some(n) = rebuild::ecosystem_note(&inherited) {
+            println!("  note: {n}");
+        }
+        if !notes.is_empty() || !inherited.is_empty() {
+            println!();
+        }
+    }
+    println!("{}", crate::workflow::preview::render(&plan, &buckets));
+    {
+        let hist = crate::extras::durations_by_name(&std::fs::read_to_string(&ctx.cfg.paths.emerge_log).unwrap_or_default());
+        let names: Vec<String> = buckets.target.iter().chain(buckets.expected.iter()).map(|e| e.cat_pn.clone()).collect();
+        println!("{}\n", crate::extras::render_eta(&crate::extras::eta(&hist, &names)));
+    }
+    if dry_run() {
+        println!("Dry run: nothing was changed.");
+        return Ok(0);
+    }
+    let yes = if buckets.unexpected.is_empty() {
+        p.ask("Rebuild now with these settings? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"))
+    } else {
+        p.ask("Unexpected packages are included. Type 'yes' to continue: ")?.map_or(false, |a| a.to_lowercase() == "yes")
+    };
+    if !yes {
+        println!("Cancelled; nothing was changed.");
+        return Ok(crate::exitcode::CANCELLED);
+    }
+
+    let start = crate::runner::logging::now_secs_pub();
+    let mut rec = journal::Record {
+        id: format!("{start}-{}", std::process::id()),
+        state: "started".into(),
+        requested: package.to_string(),
+        installed_version: target.version.clone(),
+        slot: target.slot.clone(),
+        atom: target.atom(),
+        start,
+        overrides: eff
+            .iter()
+            .map(|e| journal::OverrideRec { var: e.var.name().into(), mode: e.mode.name().into(), value: e.given.clone(), effective: e.value.clone() })
+            .collect(),
+        ..Default::default()
+    };
+    if let Err(e) = journal_write(ctx, &rec) {
+        eprintln!("warning: could not write the rebuild journal: {e}");
+    }
+    // Same version, progressively less qualified atoms, only if emerge says it has no ebuild
+    // for the more specific form. Never changes the version.
+    let cands = target.atom_candidates();
+    let mut idx = 0;
+    let mut used;
+    let result = loop {
+        used = cands[idx].clone();
+        let wf = || rebuild::build(&used, &eff, &ctx.cfg, &policy);
+        let r = run_with_autounmask(ctx, &wf, true, p);
+        let no_ebuild = matches!(&r, Ok(x) if x.code != 0 && x.lines.iter().any(|l| l.contains("no ebuilds to satisfy")));
+        if no_ebuild && idx + 1 < cands.len() {
+            println!("\nEmerge rejected {}; retrying the same version as {}\n", used.atom(), cands[idx + 1].atom());
+            idx += 1;
+            continue;
+        }
+        break r;
+    };
+    rec.atom = used.atom();
+    let target = used;
+    rec.end = crate::runner::logging::now_secs_pub();
+    let (code, state) = match &result {
+        Ok(r) => {
+            rec.log = r.log.clone().unwrap_or_default();
+            let st = match r.report.status_of(rebuild::STEP) {
+                Some(workflow::StepStatus::Succeeded) => "success",
+                Some(workflow::StepStatus::Declined) => "declined",
+                Some(workflow::StepStatus::Cancelled) => "cancelled",
+                _ => "failed",
+            };
+            (r.code, st)
+        }
+        Err(_) => (1, "failed"),
+    };
+    if let Ok(r) = &result {
+        if code != 0 && r.lines.iter().any(|l| l.contains("no ebuilds to satisfy")) {
+            println!(
+                "\nPortage found no ebuild for {}. Compare with:\n  portageq best_visible / '={}'\n  emerge -pv '={}'\nThe installed version is probably gone from the repository; port will not substitute another version.",
+                target.atom(),
+                target.cpv(),
+                target.cpv()
+            );
+        }
+    }
+    if let Ok(r) = &result {
+        if code != 0 && state == "failed" {
+            let (pkg, tail) = rebuild::failure_summary(&r.lines, 20);
+            println!("\nRebuild FAILED (exit {code}){}", pkg.map(|p| format!(" in {p}")).unwrap_or_default());
+            for l in tail {
+                println!("  | {l}");
+            }
+            if let Some(log) = &r.log {
+                println!("  full log: {log}");
+            }
+        }
+    }
+    rec.exit = code;
+    rec.state = state.into();
+    if state == "success" {
+        let (cat, pn) = target.cat_pn.split_once('/').unwrap_or(("", &target.cat_pn));
+        let dir = vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &target.version);
+        rec.recorded = eff
+            .iter()
+            .map(|e| match vdb::recorded_flag(&dir, e.var.name()) {
+                Some((src, v)) => journal::RecordedRec { var: e.var.name().into(), recorded: v, source: src.display().to_string() },
+                None => journal::RecordedRec { var: e.var.name().into(), recorded: "unavailable".into(), source: String::new() },
+            })
+            .collect();
+    }
+    if let Err(e) = journal_write(ctx, &rec) {
+        eprintln!("warning: could not update the rebuild journal: {e}");
+    }
+    result?;
+    Ok(code)
+}
+
+/// Read-only: did the last port rebuild of this package really replace it, with the requested flags?
+pub fn cmd_verify(ctx: &Ctx, a: &VerifyArgs) -> Result<i32> {
+    let q = rebuild::parse_query(&a.package);
+    let recs = journal_load(ctx);
+    let rec = recs
+        .iter()
+        .filter(|r| r.state != "started" || a.include_interrupted)
+        .filter(|r| {
+            let c = rebuild::parse_query(&r.atom).cat_pn;
+            c == q.cat_pn || c.split('/').nth(1) == Some(q.cat_pn.as_str())
+        })
+        .max_by_key(|r| r.start);
+    let Some(rec) = rec else {
+        println!("No port rebuild of '{}' found in the journal ({}).", a.package, journal_files(ctx).iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+        if ctx.euid != 0 {
+            println!("Rebuilds made before v0.3.1 were journaled in root's home; try:  sudo port verify {}", a.package);
+        }
+        let installed = vdb::scan(&ctx.cfg.paths.vdb);
+        for t in rebuild::matching_instances(&installed, &q) {
+            let dir = ctx.cfg.paths.vdb.join(t.cat_pn.split('/').next().unwrap_or("")).join(format!("{}-{}", t.cat_pn.rsplit('/').next().unwrap_or(""), t.version));
+            let e = verify::read_entry(&dir);
+            println!("\nInstall record for {}:", t.label());
+            println!("  BUILD_TIME: {}", e.build_time.map(verify::utc).unwrap_or_else(|| "(missing)".into()));
+            for (k, v) in &e.flags {
+                println!("  {k}: {v}");
+            }
+        }
+        return Ok(1);
+    };
+    let cat_pn = rebuild::parse_query(&rec.atom).cat_pn;
+    let (cat, pn) = cat_pn.split_once('/').unwrap_or(("", &cat_pn));
+    // The installed instance(s) of this package, any version: an upgrade must be visible.
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let versions: Vec<String> = installed.iter().filter(|p| p.category == cat && p.name == pn && (rec.slot.is_empty() || p.slot == rec.slot)).map(|p| p.version.clone()).collect();
+    let entry = verify::read_entry(&ctx.cfg.paths.vdb.join(cat).join(format!("{pn}-{}", versions.first().cloned().unwrap_or_else(|| rec.installed_version.clone()))));
+    let checks = verify::verify(rec, &versions, &entry);
+    println!("{}", verify::render(rec, &checks));
+    Ok(if verify::all_ok(&checks) { 0 } else { 1 })
+}
+
+/// Read-only: shows which vdb file each recorded build variable comes from, per installed instance.
+pub fn cmd_debug_vdb(ctx: &Ctx, package: &str) -> Result<i32> {
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let found = rebuild::matching_instances(&installed, &resolve_installed_query(&installed, package)?);
+    if found.is_empty() {
+        return Err(PortError::Precondition(format!("{package} is not installed")).into());
+    }
+    for t in found {
+        let (cat, pn) = t.cat_pn.split_once('/').unwrap_or(("", &t.cat_pn));
+        let dir = vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &t.version);
+        println!("{}  ({})", t.label(), dir.display());
+        for v in vdb::RECORDED_VARS {
+            match vdb::recorded_flag(&dir, v) {
+                Some((src, val)) => println!("  {v:<9} {val}\n            from {}", src.display()),
+                None => println!("  {v:<9} unavailable (no build-info/{v} and no {v} file)"),
+            }
+        }
+        println!("  (RUSTFLAGS is never recorded by Portage, so a --rustflags rebuild cannot be confirmed from here)");
+        println!("  (environment.bz2 is never used: it is the pre-build environment, not the post-filter flags)");
+    }
+    Ok(0)
+}
+
+/// Atoms from the world file; `@sets` are listed separately.
+fn read_world(ctx: &Ctx) -> Result<Vec<String>, PortError> {
+    let t = std::fs::read_to_string(&ctx.cfg.paths.world_file)
+        .map_err(|e| PortError::Precondition(format!("cannot read {}: {e}", ctx.cfg.paths.world_file.display())))?;
+    Ok(t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect())
+}
+
+/// Read-only: @world contents with installed version, slot and last build timestamp.
+pub fn cmd_world(ctx: &Ctx) -> Result<i32> {
+    let world = read_world(ctx)?;
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    if crate::jsonout::on() {
+        let rows: Vec<serde_json::Value> = world
+            .iter()
+            .map(|atom| {
+                let inst: Vec<serde_json::Value> = if atom.starts_with('@') {
+                    Vec::new()
+                } else {
+                    rebuild::matching_instances(&installed, &rebuild::parse_query(atom))
+                        .into_iter()
+                        .map(|t| {
+                            let (cat, pn) = t.cat_pn.split_once('/').unwrap_or(("", &t.cat_pn));
+                            let e = verify::read_entry(&vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &t.version));
+                            serde_json::json!({"version": t.version, "slot": t.slot, "build_time": e.build_time})
+                        })
+                        .collect()
+                };
+                serde_json::json!({"atom": atom, "is_set": atom.starts_with('@'), "installed": inst})
+            })
+            .collect();
+        crate::jsonout::emit(&serde_json::json!({"world": rows}));
+        return Ok(0);
+    }
+    println!("{:<40} {:<14} {:<8} {}", "atom", "version", "slot", "last built (UTC)");
+    for atom in world {
+        if atom.starts_with('@') {
+            println!("{atom:<40} (package set)");
+            continue;
+        }
+        let found = rebuild::matching_instances(&installed, &rebuild::parse_query(&atom));
+        if found.is_empty() {
+            println!("{atom:<40} {:<14} {:<8} -", "(not installed)", "-");
+        }
+        for t in found {
+            let (cat, pn) = t.cat_pn.split_once('/').unwrap_or(("", &t.cat_pn));
+            let e = verify::read_entry(&vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &t.version));
+            println!(
+                "{atom:<40} {:<14} {:<8} {}",
+                t.version,
+                if t.slot.is_empty() { "-" } else { &t.slot },
+                e.build_time.map(verify::utc).unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// A bare name (`alacritty`) is matched against installed packages; several categories is an error
+/// that lists them. Anything with a `/` is used as given.
+pub fn resolve_installed_query(installed: &[vdb::InstalledPkg], text: &str) -> Result<rebuild::Query, PortError> {
+    let mut q = rebuild::parse_query(text);
+    if q.cat_pn.contains('/') {
+        return Ok(q);
+    }
+    let mut hits: Vec<String> = installed.iter().map(|p| p.atom()).filter(|a| a.split_once('/').map_or(false, |(_, n)| n == q.cat_pn)).collect();
+    hits.sort();
+    hits.dedup();
+    match hits.len() {
+        0 => Err(PortError::Precondition(format!("{} is not installed", q.cat_pn))),
+        1 => {
+            q.cat_pn = hits.remove(0);
+            Ok(q)
+        }
+        _ => Err(PortError::Precondition(format!("{} matches several installed packages: {}; use the full category/name", q.cat_pn, hits.join(", ")))),
+    }
+}
+
+/// Read-only: explicit @world member, or a dependency of which installed packages.
+pub fn cmd_why(ctx: &Ctx, atom: &str) -> Result<i32> {
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let q = resolve_installed_query(&installed, atom)?;
+    let found = rebuild::matching_instances(&installed, &q);
+    if found.is_empty() {
+        return Err(PortError::Precondition(format!("{} is not installed", q.cat_pn)).into());
+    }
+    let in_world: Vec<String> = read_world(ctx)?
+        .into_iter()
+        .filter(|w| !w.starts_with('@') && rebuild::parse_query(w).cat_pn == q.cat_pn)
+        .collect();
+    if !in_world.is_empty() {
+        println!("{} is in @world (explicitly installed): {}", q.cat_pn, in_world.join(", "));
+    } else {
+        println!("{} is not in @world: it is installed as a dependency.", q.cat_pn);
+    }
+    require_tool(&ctx.exec, "equery", "It is needed to list reverse dependencies.")?;
+    let r = ctx.exec.capture("equery", &["--quiet".into(), "depends".into(), q.cat_pn.clone()]).map_err(|e| PortError::Precondition(e.to_string()))?;
+    let deps: Vec<&str> = r.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if deps.is_empty() {
+        println!("Nothing installed depends on it.");
+    } else {
+        println!("Required by:");
+        for d in deps {
+            println!("  {d}");
+        }
+    }
+    Ok(0)
+}
+
+/// Unread items from `eselect news list` lines like `  [1]   N  2024-01-02  Title`.
+pub fn parse_unread_news(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let t = l.trim_start();
+            let rest = t.strip_prefix('[')?.split_once(']')?.1.trim_start();
+            let rest = rest.strip_prefix('N')?;
+            let rest = rest.trim_start();
+            let (date, title) = rest.split_once(char::is_whitespace)?;
+            (date.len() == 10 && date.as_bytes()[4] == b'-').then(|| (date.to_string(), title.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Read-only: unread news; reading happens in the user's pager via eselect, not inside port.
+pub fn cmd_news(ctx: &Ctx) -> Result<i32> {
+    require_tool(&ctx.exec, "eselect", "It is needed to list news items.")?;
+    // `count new` is what preflight uses and is reliable; `list` can exit non-zero when there is nothing to list.
+    let count = ctx.exec.capture("eselect", &["news".into(), "count".into(), "new".into()]).map_err(|e| PortError::Precondition(e.to_string()))?;
+    if count.outcome.success() && count.stdout.trim() == "0" {
+        if crate::jsonout::on() {
+            crate::jsonout::emit(&serde_json::json!({"unread": []}));
+        } else {
+            println!("No unread news.");
+        }
+        return Ok(0);
+    }
+    let r = ctx.exec.capture("eselect", &["news".into(), "list".into()]).map_err(|e| PortError::Precondition(e.to_string()))?;
+    let unread = parse_unread_news(&r.stdout);
+    if !r.outcome.success() && unread.is_empty() {
+        let why = format!("{}{}", r.stdout, r.stderr).trim().to_string();
+        return Err(PortError::Precondition(format!("eselect news list failed (exit {}){}", r.outcome.code(), if why.is_empty() { String::new() } else { format!(": {why}") })).into());
+    }
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({"unread": unread.iter().map(|(d, t)| serde_json::json!({"date": d, "title": t})).collect::<Vec<_>>()}));
+        return Ok(0);
+    }
+    if unread.is_empty() {
+        println!("No unread news.");
+        return Ok(0);
+    }
+    println!("{} unread news item(s):", unread.len());
+    for (d, t) in unread {
+        println!("  {d}  {t}");
+    }
+    println!("\nRead them with:  eselect news read");
+    Ok(0)
+}
+
+fn tuning_path(ctx: &Ctx) -> std::path::PathBuf {
+    let dir = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    crate::tune::jsonl_path(&dir)
+}
+
+/// Read-only advisor. Prints estimates and never modifies any configuration file.
+pub fn cmd_tune(ctx: &Ctx, a: &crate::cli::TuneArgs) -> Result<i32> {
+    use crate::cli::TuneProfile;
+    let profile = match a.profile {
+        TuneProfile::Fast => crate::tune::Profile::Fast,
+        TuneProfile::Balanced => crate::tune::Profile::Balanced,
+        TuneProfile::Quiet => crate::tune::Profile::Quiet,
+    };
+    if !ctx.cfg.tuning.collect {
+        println!("Collection is off ([tuning] collect = false); showing what is already recorded.");
+    }
+    let runs = crate::tune::load_runs(&tuning_path(ctx));
+    print!("{}", crate::tune::render(&crate::tune::advise(&runs, profile)));
+    Ok(0)
+}
+
+/// Larry's banner lines for this launch, or empty when Larry is off or has nothing true to say.
+fn larry_banner(ctx: &Ctx, facts: &[crate::preflight::Fact]) -> Vec<String> {
+    larry_banner_for(&ctx.cfg, ctx.euid, ctx.no_tui, facts)
+}
+
+fn larry_banner_for(cfg: &Config, euid: u32, no_tui: bool, facts: &[crate::preflight::Fact]) -> Vec<String> {
+    use crate::ui::larry;
+    let on = larry::enabled(cfg.interface.larry, no_tui, crate::jsonout::on(), std::io::stdout().is_terminal(), std::env::var_os("NO_COLOR").is_some());
+    if !on {
+        return Vec::new();
+    }
+    let conf_dir = if euid == 0 { std::path::PathBuf::from("/etc/port") } else { Config::default_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default() };
+    let custom = std::fs::read_to_string(conf_dir.join("larry.toml")).map(|t| larry::parse_flavor(&t)).unwrap_or_default();
+    let state = cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let recent_path = state.join("larry.recent");
+    let recent = larry::load_recent(&recent_path);
+    let day = crate::runner::logging::now_secs_pub() / 86_400;
+    let msg = larry::choose(&larry::fact_lines(facts), &larry::flavor_or_default(custom), &recent, &larry::Mood { after_failure: false, destructive: false }, day);
+    match msg {
+        Some(m) => {
+            larry::save_recent(&recent_path, recent, &m);
+            larry::render(&m, larry::greeting_name().as_deref())
+        }
+        None => Vec::new(),
+    }
+}
+
+/// `theme = "custom"` reads named color slots from `theme.toml` next to the config (never code);
+/// a missing or invalid file falls back to the default theme with a warning.
+pub fn load_theme(ctx: &Ctx) -> Theme {
+    if ctx.cfg.ui.theme != "custom" {
+        return Theme::by_name(&ctx.cfg.ui.theme);
+    }
+    let dir = if ctx.euid == 0 { std::path::PathBuf::from("/etc/port") } else { Config::default_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default() };
+    match std::fs::read_to_string(dir.join("theme.toml")).map_err(|e| e.to_string()).and_then(|t| Theme::from_toml(&t)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("warning: custom theme ignored ({e})");
+            Theme::by_name("catppuccin-mocha")
+        }
+    }
+}
+
+/// Housekeeping after a real run: count merged packages (milestones) and notify after long runs.
+fn after_run(ctx: &Ctx, wf: &Workflow, ok: bool, secs: u64, log_offset: u64) {
+    let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    if ok {
+        // only what this run appended: a byte offset, so back-to-back runs never double-count
+        let log = std::fs::read(&ctx.cfg.paths.emerge_log)
+            .map(|b| String::from_utf8_lossy(b.get(log_offset as usize..).unwrap_or(&b)).into_owned())
+            .unwrap_or_default();
+        let n = crate::extras::completed_between(&log, 0, u64::MAX);
+        if let Some(m) = crate::extras::record_merges(&crate::extras::counter_path(&state), n) {
+            println!("Milestone: {m} packages merged through port.");
+        }
+    }
+    if crate::notify::should_notify(ctx.cfg.interface.notify, secs) {
+        let uid = if ctx.euid == 0 { crate::notify::invoking_uid(std::env::var("SUDO_UID").ok().as_deref()) } else { None };
+        if ctx.euid != 0 || uid.is_some() {
+            let (s, b) = crate::notify::message(&wf.name, ok, secs);
+            crate::notify::send(&ctx.exec, uid, &s, &b);
+        }
+    }
+}
+
+/// Runs queued dashboard actions in order, honoring `behavior.stop_on_failure`.
+pub fn run_items(ctx: &Ctx, items: &[ui::menu::MenuItem], p: &mut dyn Prompter, bin: BinpkgMode) {
+    for &it in items {
+        println!("\n══ {} ══", it.label());
+        match run_menu_item(ctx, it, p, bin) {
+            Ok(0) => {}
+            Ok(c) => {
+                println!("\n{} finished with exit code {c}.", it.label());
+                if ctx.cfg.behavior.stop_on_failure {
+                    println!("Remaining queued actions skipped (behavior.stop_on_failure).");
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("port: {e:#}");
+                if ctx.cfg.behavior.stop_on_failure {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// From the dashboard (not root): run the queue as root via sudo/doas, then come back.
+pub fn elevate_queue(ctx: &Ctx, items: &[ui::menu::MenuItem], bin: BinpkgMode) -> Option<i32> {
+    elevate_queue_with(ctx, items, bin, &|n| crate::elevate::find_in_system_dirs(n), &crate::elevate::is_root_trusted)
+}
+
+pub fn elevate_queue_with(
+    ctx: &Ctx,
+    items: &[ui::menu::MenuItem],
+    bin: BinpkgMode,
+    find: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+    trusted: &dyn Fn(&std::path::Path) -> bool,
+) -> Option<i32> {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let plan = match crate::elevate::plan(ctx.euid, ctx.cfg.behavior.elevation, &exe, items, bin, find, trusted) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("port: {e}");
+            return None;
+        }
+    };
+    println!("\nThese actions need root. Running them through {} (you will be asked for your password by {} itself):", plan.program.display(), plan.program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    match crate::elevate::run(&ctx.exec, &plan) {
+        Ok(c) => {
+            if c != 0 {
+                println!("\nThe elevated run ended with exit code {c} (a wrong password, a refusal by sudo, or a failed action; see above).");
+            }
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("port: could not start {}: {e}", plan.program.display());
+            None
+        }
+    }
+}

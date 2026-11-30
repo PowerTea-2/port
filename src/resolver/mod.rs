@@ -1,0 +1,201 @@
+pub mod eix;
+pub mod matching;
+pub mod selection;
+
+use crate::backend::eix::Candidate;
+use crate::backend::vdb::{self, InstalledPkg};
+use crate::errors::PortError;
+use matching::{decide, rank, Decision, MatchKind, Ranked};
+use selection::{choose, Prompter, Selection};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SearchMode {
+    Substring,
+    Exact,
+    Fuzzy(u8),
+    Atom,
+}
+
+pub trait PackageSource {
+    fn search(&self, query: &str, mode: SearchMode) -> Result<Vec<Candidate>, PortError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResolverOptions {
+    pub fuzzy: bool,
+    pub distance: u8,
+    pub auto_select_exact: bool,
+}
+
+impl ResolverOptions {
+    pub fn from_config(c: &crate::config::ResolverConfig) -> Self {
+        Self {
+            fuzzy: c.fuzzy_matching,
+            distance: c.fuzzy_distance,
+            auto_select_exact: c.auto_select_exact,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Resolution {
+    /// Category-qualified atom, version atom or set: handed to Portage untouched.
+    Passthrough(String),
+    Resolved(Candidate, MatchKind),
+    Ambiguous(Vec<Ranked>),
+    NoMatch { suggestions: Vec<Candidate> },
+}
+
+/// Anything already shaped like a Portage atom or set is never fuzzy-resolved.
+pub fn is_atom(q: &str) -> bool {
+    q.starts_with(|c: char| "=<>~!@".contains(c)) || q.contains('/')
+}
+
+pub fn fill_installed(cands: &mut [Candidate], installed: &[InstalledPkg]) {
+    for c in cands {
+        c.installed = vdb::versions_of(installed, &c.atom());
+    }
+}
+
+/// Installed packages as candidates (used for removal and info).
+pub struct VdbSource<'a> {
+    pub installed: &'a [InstalledPkg],
+}
+
+impl PackageSource for VdbSource<'_> {
+    fn search(&self, _q: &str, _m: SearchMode) -> Result<Vec<Candidate>, PortError> {
+        let mut map: Vec<Candidate> = Vec::new();
+        for p in self.installed {
+            match map.iter_mut().find(|c| c.category == p.category && c.name == p.name) {
+                Some(c) => c.installed.push(p.version.clone()),
+                None => map.push(Candidate {
+                    category: p.category.clone(),
+                    name: p.name.clone(),
+                    installed: vec![p.version.clone()],
+                    ..Default::default()
+                }),
+            }
+        }
+        Ok(map)
+    }
+}
+
+fn merge(into: &mut Vec<Candidate>, more: Vec<Candidate>) {
+    for c in more {
+        if !into.iter().any(|x| x.atom() == c.atom()) {
+            into.push(c);
+        }
+    }
+}
+
+/// Collects and ranks candidates for a name query (substring, then fuzzy).
+pub fn gather(
+    src: &dyn PackageSource,
+    installed: &[InstalledPkg],
+    query: &str,
+    opts: &ResolverOptions,
+) -> Result<Vec<Ranked>, PortError> {
+    let dist = if opts.fuzzy { opts.distance } else { 0 };
+    let mut cands = src.search(query, SearchMode::Substring)?;
+    if dist > 0 {
+        merge(&mut cands, src.search(query, SearchMode::Fuzzy(dist))?);
+    }
+    fill_installed(&mut cands, installed);
+    Ok(rank(query, cands, dist as usize))
+}
+
+pub fn resolve_query(
+    src: &dyn PackageSource,
+    installed: &[InstalledPkg],
+    query: &str,
+    opts: &ResolverOptions,
+) -> Result<Resolution, PortError> {
+    if is_atom(query) {
+        return Ok(Resolution::Passthrough(query.to_string()));
+    }
+    let dist = if opts.fuzzy { opts.distance } else { 0 };
+    let ranked = gather(src, installed, query, opts)?;
+    match decide(query, ranked, opts.auto_select_exact) {
+        Decision::Resolved(c, k) => Ok(Resolution::Resolved(c, k)),
+        Decision::Ambiguous(r) => Ok(Resolution::Ambiguous(r)),
+        Decision::None => {
+            let mut suggestions = Vec::new();
+            if opts.fuzzy {
+                let wide = (dist + 2).min(5);
+                let mut c = src.search(query, SearchMode::Fuzzy(wide))?;
+                fill_installed(&mut c, installed);
+                suggestions = rank(query, c, wide as usize)
+                    .into_iter()
+                    .take(5)
+                    .map(|r| r.candidate)
+                    .collect();
+            }
+            Ok(Resolution::NoMatch { suggestions })
+        }
+    }
+}
+
+/// Resolves every query to atoms, asking the user wherever the intent is ambiguous.
+pub fn resolve_all(
+    src: &dyn PackageSource,
+    installed: &[InstalledPkg],
+    queries: &[String],
+    opts: &ResolverOptions,
+    p: &mut dyn Prompter,
+) -> Result<Vec<String>, PortError> {
+    let mut atoms: Vec<String> = Vec::new();
+    let push = |a: String, atoms: &mut Vec<String>| {
+        if !atoms.contains(&a) {
+            atoms.push(a);
+        }
+    };
+    for q in queries {
+        let mut query = q.clone();
+        loop {
+            match resolve_query(src, installed, &query, opts)? {
+                Resolution::Passthrough(a) => {
+                    push(a, &mut atoms);
+                    break;
+                }
+                Resolution::Resolved(c, kind) => {
+                    let how = match kind {
+                        MatchKind::Exact => "exact match".to_string(),
+                        MatchKind::Fuzzy(d) => format!("fuzzy match, distance {d}"),
+                        _ => "name match".to_string(),
+                    };
+                    p.say(&format!("Resolved '{query}' -> {} ({how})", c.atom()));
+                    push(c.atom(), &mut atoms);
+                    break;
+                }
+                Resolution::Ambiguous(r) => {
+                    let cands: Vec<Candidate> = r.into_iter().take(15).map(|x| x.candidate).collect();
+                    match choose(p, &query, &cands).map_err(|e| PortError::Selection(e.to_string()))? {
+                        Selection::Chosen(list) => {
+                            for c in list {
+                                push(c.atom(), &mut atoms);
+                            }
+                            break;
+                        }
+                        Selection::Refine(nq) => query = nq,
+                        Selection::Cancel => return Err(PortError::Cancelled),
+                    }
+                }
+                Resolution::NoMatch { suggestions } => {
+                    let mut m = format!("No package matches '{query}'.");
+                    if suggestions.is_empty() {
+                        m.push_str("\nTry a shorter query, or check that the eix index is current (sudo eix-update).");
+                    } else {
+                        m.push_str("\nClosest names:");
+                        for s in &suggestions {
+                            m.push_str(&format!("\n  {}", s.atom()));
+                        }
+                        m.push_str("\nNothing was selected; re-run with one of these atoms.");
+                    }
+                    p.say(&m);
+                    return Err(PortError::NoMatch(query));
+                }
+            }
+        }
+    }
+    Ok(atoms)
+}

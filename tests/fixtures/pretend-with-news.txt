@@ -1,0 +1,12 @@
+#@ portage: 3.0.65
+#@ command: LC_ALL=C emerge --pretend --verbose --oneshot --color=n --nospinner --reinstall-atoms media-libs/mesa:0 =media-libs/mesa-24.1.0:0::gentoo
+#@ origin: SYNTHETIC (hand-written to the documented output format; replace with a real capture)
+ * IMPORTANT: 2 news items need reading for repository 'gentoo'.
+ * Use eselect news read to view new items.
+
+These are the packages that would be merged, in order:
+
+Calculating dependencies  ... done!
+[ebuild   R    ] media-libs/mesa-24.1.0:0::gentoo  USE="X llvm" 0 KiB
+
+Total: 1 package (1 reinstall), Size of downloads: 0 KiB

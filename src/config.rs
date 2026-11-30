@@ -1,0 +1,592 @@
+use crate::errors::PortError;
+use serde::Deserialize;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// System-wide, root-owned, trusted configuration.
+pub const SYSTEM_CONFIG: &str = "/etc/port/config.toml";
+
+/// Absolute, no `..`, and equal to or below /etc or /var.
+pub fn is_trusted_location(p: &Path) -> bool {
+    use std::path::Component;
+    p.is_absolute()
+        && !p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && (p.starts_with("/etc") || p.starts_with("/var") || p.starts_with("/run"))
+}
+
+/// A trusted config must be owned by root and not writable by group or others.
+fn check_trusted_file(p: &Path) -> Result<(), PortError> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).map_err(|e| PortError::Config(format!("{}: {e}", p.display())))?;
+    if m.uid() != 0 || m.mode() & 0o022 != 0 {
+        return Err(PortError::Config(format!("{} must be owned by root and not writable by group/others", p.display())));
+    }
+    Ok(())
+}
+
+/// Home directory of `$SUDO_USER` from the passwd database (never from `$HOME`).
+fn sudo_user_home() -> Option<PathBuf> {
+    let name = std::env::var("SUDO_USER").ok()?;
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && name != "root";
+    if !ok {
+        return None;
+    }
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: c is a valid NUL-terminated string; the returned pointer is read immediately.
+    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+    if pw.is_null() {
+        return None;
+    }
+    // SAFETY: pw is non-null and pw_dir is a NUL-terminated string owned by libc.
+    let dir = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+/// How the dashboard gets root for actions that change the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Elevation {
+    #[default]
+    Sudo,
+    Doas,
+    /// Never elevate from the dashboard; start `port` with sudo yourself.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum BinpkgMode {
+    /// Do not inject options; respect the user's Portage configuration
+    #[default]
+    Inherit,
+    /// --usepkg
+    Local,
+    /// --getbinpkg
+    Remote,
+    /// --usepkgonly (never compile)
+    LocalOnly,
+    /// --getbinpkgonly (never compile)
+    RemoteOnly,
+}
+
+impl BinpkgMode {
+    pub const ALL: [BinpkgMode; 5] = [Self::Inherit, Self::Local, Self::Remote, Self::LocalOnly, Self::RemoteOnly];
+    pub fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Inherit => None,
+            Self::Local => Some("--usepkg"),
+            Self::Remote => Some("--getbinpkg"),
+            Self::LocalOnly => Some("--usepkgonly"),
+            Self::RemoteOnly => Some("--getbinpkgonly"),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::LocalOnly => "local-only",
+            Self::RemoteOnly => "remote-only",
+        }
+    }
+    pub fn is_only(self) -> bool {
+        matches!(self, Self::LocalOnly | Self::RemoteOnly)
+    }
+    pub fn describe(self) -> String {
+        match (self.flag(), self.is_only()) {
+            (None, _) => "inherit (Portage configuration)".into(),
+            (Some(f), true) => format!("{} ({f}) — binaries only, no compiling", self.name()),
+            (Some(f), false) => format!("{} ({f}) — compiles when no suitable binary", self.name()),
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct BinpkgConfig {
+    pub mode: BinpkgMode,
+}
+
+pub const THEMES: &[&str] = &["catppuccin-mocha", "catppuccin-latte", "gentoo", "mono", "custom"];
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub theme: String,
+    pub animations: bool,
+    pub show_package_details: bool,
+    pub show_recent_output: bool,
+    pub compact_install: bool,
+}
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: "catppuccin-mocha".into(),
+            animations: true,
+            show_package_details: true,
+            show_recent_output: true,
+            compact_install: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfig {
+    pub sync: bool,
+    pub eix_update: bool,
+    pub deep: bool,
+    pub newuse: bool,
+    pub with_bdeps: bool,
+    pub depclean: bool,
+    pub preserved_rebuild: bool,
+    /// Use --changed-use instead of --newuse (ignores IUSE-only changes; usually far fewer rebuilds).
+    pub changed_use: bool,
+    /// Pass --keep-going: skip a failing package and continue with the rest.
+    pub keep_going: bool,
+    /// Pass --backtrack=N (Portage default is 10); raise it for hard dependency graphs.
+    pub backtrack: Option<u32>,
+}
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            sync: true,
+            eix_update: true,
+            deep: true,
+            newuse: true,
+            with_bdeps: false,
+            depclean: true,
+            preserved_rebuild: true,
+            changed_use: false,
+            keep_going: false,
+            backtrack: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResolverConfig {
+    pub use_eix: bool,
+    pub fuzzy_matching: bool,
+    pub fuzzy_distance: u8,
+    pub auto_select_exact: bool,
+}
+impl Default for ResolverConfig {
+    fn default() -> Self {
+        Self {
+            use_eix: true,
+            fuzzy_matching: true,
+            fuzzy_distance: 2,
+            auto_select_exact: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputConfig {
+    pub quiet_build: bool,
+    pub save_session_logs: bool,
+    pub timestamps: bool,
+}
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            quiet_build: true,
+            save_session_logs: true,
+            timestamps: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BehaviorConfig {
+    pub stop_on_failure: bool,
+    pub confirm_removals: bool,
+    /// `port raw-emerge` adds --ask to mutating commands that have neither --ask nor --pretend.
+    pub auto_ask: bool,
+    /// sudo | doas | none: how the dashboard asks for root (the tool prompts for the password itself).
+    pub elevation: Elevation,
+    /// Offer to apply Portage's autounmask suggestions (always shown and confirmed first).
+    pub autounmask: bool,
+}
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self {
+            stop_on_failure: true,
+            confirm_removals: true,
+            auto_ask: true,
+            elevation: Elevation::Sudo,
+            autounmask: true,
+        }
+    }
+}
+
+/// Filesystem locations; overridable for unusual systems and for tests.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathsConfig {
+    pub vdb: PathBuf,
+    pub eix_cache: PathBuf,
+    pub repos_dir: PathBuf,
+    pub portage_tmpdir: PathBuf,
+    pub emerge_log: PathBuf,
+    pub etc_dir: PathBuf,
+    pub preserved_libs_registry: PathBuf,
+    pub world_file: PathBuf,
+    pub distdir: PathBuf,
+    pub pkgdir: PathBuf,
+    pub log_dir: PathBuf,
+    pub boot_dir: PathBuf,
+    pub src_dir: PathBuf,
+    /// Lock directory for `port edit`.
+    pub run_dir: PathBuf,
+    /// Where port keeps its own state (rebuild journal). Default: $XDG_STATE_HOME/port
+    pub state_dir: Option<PathBuf>,
+}
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            vdb: "/var/db/pkg".into(),
+            eix_cache: "/var/cache/eix/portage.eix".into(),
+            repos_dir: "/var/db/repos".into(),
+            portage_tmpdir: "/var/tmp/portage".into(),
+            emerge_log: "/var/log/emerge.log".into(),
+            etc_dir: "/etc".into(),
+            preserved_libs_registry: "/var/lib/portage/preserved_libs_registry".into(),
+            world_file: "/var/lib/portage/world".into(),
+            distdir: "/var/cache/distfiles".into(),
+            pkgdir: "/var/cache/binpkgs".into(),
+            log_dir: "/var/log/portage".into(),
+            boot_dir: "/boot".into(),
+            src_dir: "/usr/src".into(),
+            run_dir: "/run/port".into(),
+            state_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryConfig {
+    /// Rotate history.jsonl into history.jsonl.1 when it reaches this size.
+    pub max_bytes: u64,
+}
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self { max_bytes: crate::workflow::journal::DEFAULT_MAX_BYTES }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PreflightConfig {
+    /// Read-only startup checks (news, config updates, disk space, ...). Never runs for raw-emerge etc.
+    pub enabled: bool,
+    /// Per-task timeout in seconds; a slow task reports "unavailable".
+    pub timeout_secs: u64,
+}
+impl Default for PreflightConfig {
+    fn default() -> Self {
+        Self { enabled: true, timeout_secs: 5 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct InterfaceConfig {
+    /// Mouse clicks and wheel in addition to the keyboard (Shift+click still selects text).
+    pub mouse: bool,
+    /// Larry the Cow on the dashboard.
+    pub larry: bool,
+    /// notify-send after builds longer than 10 minutes.
+    pub notify: bool,
+}
+impl Default for InterfaceConfig {
+    fn default() -> Self {
+        Self { mouse: true, larry: true, notify: false }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuningConfig {
+    /// Opt-in: while an emerge launched by port runs, sample load/memory/PSI minima and peaks and
+    /// append one record per run to tuning.jsonl. Off by default; nothing is written when off.
+    pub collect: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub ui: UiConfig,
+    pub update: UpdateConfig,
+    pub resolver: ResolverConfig,
+    pub output: OutputConfig,
+    pub behavior: BehaviorConfig,
+    pub paths: PathsConfig,
+    pub binpkg: BinpkgConfig,
+    pub history: HistoryConfig,
+    pub preflight: PreflightConfig,
+    pub tuning: TuningConfig,
+    pub interface: InterfaceConfig,
+}
+
+impl Config {
+    pub fn default_path() -> Option<PathBuf> {
+        if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(x).join("port/config.toml"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".config/port/config.toml"))
+    }
+
+    pub fn parse(text: &str) -> Result<Config, PortError> {
+        let cfg: Config = toml::from_str(text).map_err(|e| PortError::Config(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Non-root: explicit path (`--config`), `$PORT_CONFIG`, or the default user path.
+    /// Root (sudo): `/etc/port/config.toml` is trusted; the invoking user's config (or `--config`)
+    /// is untrusted input whose path-like keys must stay under /var/ or /etc/. `$PORT_CONFIG` and
+    /// `$XDG_CONFIG_HOME` are ignored for root: both are controlled by the invoking user.
+    pub fn load(explicit: Option<&Path>) -> Result<Config, PortError> {
+        #[allow(unused_mut)]
+        let mut cfg = Self::load_inner(explicit)?;
+        // Test builds only (feature `test-shims`): keep end-to-end tests out of the real state dir.
+        #[cfg(feature = "test-shims")]
+        if let Some(d) = std::env::var_os("PORT_TEST_STATE_DIR") {
+            cfg.paths.state_dir = Some(d.into());
+        }
+        Ok(cfg)
+    }
+
+    fn load_inner(explicit: Option<&Path>) -> Result<Config, PortError> {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            let user = match explicit {
+                Some(p) => Some((p.to_path_buf(), true)),
+                None => sudo_user_home().map(|h| (h.join(".config/port/config.toml"), false)),
+            };
+            return Self::load_layered(Some(Path::new(SYSTEM_CONFIG)), user.as_ref().map(|(p, r)| (p.as_path(), *r)), true);
+        }
+        let env_path = std::env::var_os("PORT_CONFIG").map(PathBuf::from);
+        let (path, required) = match (explicit, env_path) {
+            (Some(p), _) => (Some(p.to_path_buf()), true),
+            (None, Some(p)) => (Some(p), true),
+            (None, None) => (Self::default_path(), false),
+        };
+        let Some(path) = path else {
+            return Ok(Config::default());
+        };
+        Self::load_layered(None, Some((&path, required)), false)
+    }
+
+    /// `system`: trusted file (optional). `user`: (path, must_exist), untrusted when `untrusted_user`.
+    /// The user file is overlaid section by section on the system file.
+    pub fn load_layered(system: Option<&Path>, user: Option<(&Path, bool)>, untrusted_user: bool) -> Result<Config, PortError> {
+        let read = |p: &Path, required: bool| -> Result<Option<String>, PortError> {
+            match std::fs::read_to_string(p) {
+                Ok(t) => Ok(Some(t)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => Ok(None),
+                Err(e) => Err(PortError::Config(format!("{}: {}", p.display(), e))),
+            }
+        };
+        let table = |p: &Path, t: &str| -> Result<toml::Table, PortError> {
+            toml::from_str::<toml::Table>(t).map_err(|e| PortError::Config(format!("{}: {}", p.display(), e)))
+        };
+        let mut merged = toml::Table::new();
+        if let Some(sp) = system {
+            if let Some(t) = read(sp, false)? {
+                check_trusted_file(sp)?;
+                merged = table(sp, &t)?;
+                Self::parse(&t).map_err(|e| PortError::Config(format!("{}: {}", sp.display(), e)))?;
+            }
+        }
+        if let Some((up, required)) = user {
+            if let Some(t) = read(up, required)? {
+                let cfg = Self::parse(&t).map_err(|e| PortError::Config(format!("{}: {}", up.display(), e)))?;
+                if untrusted_user {
+                    cfg.validate_untrusted().map_err(|e| PortError::Config(format!("{}: {}", up.display(), e)))?;
+                }
+                for (k, v) in table(up, &t)? {
+                    match (merged.get_mut(&k), v) {
+                        (Some(toml::Value::Table(a)), toml::Value::Table(b)) => a.extend(b),
+                        (_, v) => {
+                            merged.insert(k, v);
+                        }
+                    }
+                }
+            }
+        }
+        let text = toml::to_string(&merged).map_err(|e| PortError::Config(e.to_string()))?;
+        Self::parse(&text)
+    }
+
+    /// Config read by a root process from a user-writable location is declarative only.
+    /// There are no command or executable keys (unknown keys are rejected at parse time), and
+    /// every path must be absolute, free of `..`, and under /var/ or /etc/.
+    pub fn validate_untrusted(&self) -> Result<(), PortError> {
+        let p = &self.paths;
+        let mut all: Vec<(&str, &Path)> = vec![
+            ("paths.vdb", &p.vdb),
+            ("paths.eix_cache", &p.eix_cache),
+            ("paths.repos_dir", &p.repos_dir),
+            ("paths.portage_tmpdir", &p.portage_tmpdir),
+            ("paths.emerge_log", &p.emerge_log),
+            ("paths.etc_dir", &p.etc_dir),
+            ("paths.preserved_libs_registry", &p.preserved_libs_registry),
+            ("paths.world_file", &p.world_file),
+            ("paths.distdir", &p.distdir),
+            ("paths.pkgdir", &p.pkgdir),
+            ("paths.log_dir", &p.log_dir),
+            ("paths.boot_dir", &p.boot_dir),
+            ("paths.src_dir", &p.src_dir),
+            ("paths.run_dir", &p.run_dir),
+        ];
+        if let Some(d) = &p.state_dir {
+            all.push(("paths.state_dir", d));
+        }
+        let d = PathsConfig::default();
+        let defaults: [&Path; 2] = [&d.boot_dir, &d.src_dir];
+        for (key, path) in all {
+            // /boot and /usr/src are only listed by `clean --report`; their built-in defaults are fine.
+            if !is_trusted_location(path) && !defaults.contains(&path) {
+                return Err(PortError::Config(format!(
+                    "{key} = {} is not allowed in a user-writable config used under sudo (must be an absolute path under /var/ or /etc/)",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), PortError> {
+        if !THEMES.contains(&self.ui.theme.as_str()) {
+            return Err(PortError::Config(format!(
+                "ui.theme '{}' is unknown (available: {})",
+                self.ui.theme,
+                THEMES.join(", ")
+            )));
+        }
+        if self.resolver.fuzzy_distance > 5 {
+            return Err(PortError::Config(
+                "resolver.fuzzy_distance must be between 0 and 5".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_toml_like(&self) -> String {
+        format!(
+            "[ui]\ntheme = {:?}\nanimations = {}\nshow_package_details = {}\nshow_recent_output = {}\ncompact_install = {}\n\n\
+             [update]\nsync = {}\neix_update = {}\ndeep = {}\nnewuse = {}\nwith_bdeps = {}\ndepclean = {}\npreserved_rebuild = {}\nchanged_use = {}\nkeep_going = {}\n\n\
+             [resolver]\nuse_eix = {}\nfuzzy_matching = {}\nfuzzy_distance = {}\nauto_select_exact = {}\n\n\
+             [output]\nquiet_build = {}\nsave_session_logs = {}\ntimestamps = {}\n\n\
+             [behavior]\nstop_on_failure = {}\nconfirm_removals = {}\nautounmask = {}\n\n[binpkg]\nmode = {:?}\n\n[history]\nmax_bytes = {}\n",
+            self.ui.theme, self.ui.animations, self.ui.show_package_details, self.ui.show_recent_output,
+            self.ui.compact_install, self.update.sync, self.update.eix_update, self.update.deep,
+            self.update.newuse, self.update.with_bdeps, self.update.depclean, self.update.preserved_rebuild, self.update.changed_use, self.update.keep_going,
+            self.resolver.use_eix, self.resolver.fuzzy_matching, self.resolver.fuzzy_distance,
+            self.resolver.auto_select_exact, self.output.quiet_build, self.output.save_session_logs,
+            self.output.timestamps, self.behavior.stop_on_failure, self.behavior.confirm_removals, self.behavior.autounmask, self.binpkg.mode.name(), self.history.max_bytes
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_validate() {
+        Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn parses_spec_example() {
+        let c = Config::parse(
+            "[ui]\ntheme=\"catppuccin-mocha\"\n[update]\nwith_bdeps=true\n[resolver]\nfuzzy_distance=1\n",
+        )
+        .unwrap();
+        assert!(c.update.with_bdeps);
+        assert_eq!(c.resolver.fuzzy_distance, 1);
+        assert!(c.update.sync);
+    }
+
+    #[test]
+    fn binpkg_mode_default_and_parse() {
+        assert_eq!(Config::default().binpkg.mode, BinpkgMode::Inherit);
+        assert_eq!(Config::parse("[binpkg]\nmode=\"remote-only\"").unwrap().binpkg.mode, BinpkgMode::RemoteOnly);
+        let e = Config::parse("[binpkg]\nmode=\"fast\"").unwrap_err().to_string();
+        assert!(e.contains("fast") && e.contains("remote-only"), "{e}");
+        assert!(Config::parse("[binpkg]\nmod=\"local\"").is_err());
+    }
+
+    #[test]
+    fn untrusted_config_cannot_redirect_paths_or_add_commands() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("user.toml");
+        let load = |text: &str| {
+            std::fs::write(&f, text).unwrap();
+            Config::load_layered(None, Some((&f, true)), true)
+        };
+        assert!(load("[paths]\nstate_dir=\"/var/lib/port\"\n").is_ok());
+        for bad in ["state_dir=\"/home/u/state\"", "state_dir=\"relative\"", "state_dir=\"/var/../home/u\"", "emerge_log=\"/tmp/x\"", "etc_dir=\"/etc/../tmp\""] {
+            let e = load(&format!("[paths]\n{bad}\n")).unwrap_err().to_string();
+            assert!(e.contains("not allowed"), "{bad}: {e}");
+        }
+        // command-like keys are unknown keys, rejected outright
+        assert!(load("emerge_bin=\"/tmp/evil\"\n").is_err());
+        assert!(load("[paths]\nemerge=\"/tmp/evil\"\n").is_err());
+        assert!(load("[output]\nhook=\"rm -rf /\"\n").is_err());
+    }
+
+    #[test]
+    fn user_config_overlays_system_config_per_section() {
+        let d = tempfile::tempdir().unwrap();
+        let (sys, usr) = (d.path().join("sys.toml"), d.path().join("usr.toml"));
+        std::fs::write(&sys, "[paths]\nstate_dir=\"/var/lib/port\"\n[ui]\ntheme=\"mono\"\nanimations=false\n").unwrap();
+        std::fs::write(&usr, "[ui]\nanimations=true\n").unwrap();
+        let c = Config::load_layered(Some(&sys), Some((&usr, true)), true).unwrap();
+        assert_eq!(c.paths.state_dir.as_deref(), Some(Path::new("/var/lib/port")));
+        assert_eq!(c.ui.theme, "mono");
+        assert!(c.ui.animations);
+    }
+
+    #[test]
+    fn example_config_parses_and_matches_defaults() {
+        let text = include_str!("../contrib/config.example.toml");
+        assert_eq!(Config::parse(text).unwrap(), Config::default());
+        Config::parse(text).unwrap().validate_untrusted().unwrap();
+    }
+
+    #[test]
+    fn trusted_location_rules() {
+        for ok in ["/var/lib/port", "/etc", "/etc/portage", "/var/db/pkg", "/run/port"] {
+            assert!(is_trusted_location(Path::new(ok)), "{ok}");
+        }
+        for bad in ["/home/u", "/tmp/x", "/varnish", "/etcetera", "etc/x", "/var/../tmp"] {
+            assert!(!is_trusted_location(Path::new(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        assert!(Config::parse("[ui]\ntheme=\"neon\"").is_err());
+        assert!(Config::parse("[resolver]\nfuzzy_distance=9").is_err());
+        assert!(Config::parse("[update]\nsynk=true").is_err());
+    }
+}

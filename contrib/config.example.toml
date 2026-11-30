@@ -1,0 +1,80 @@
+# port configuration: every key, its default, and whether a user copy may set it under sudo.
+# Locations
+#   non-root : $XDG_CONFIG_HOME/port/config.toml or ~/.config/port/config.toml ($PORT_CONFIG, --config)
+#   under sudo: /etc/port/config.toml (root-owned, trusted), overlaid by the invoking user's
+#               ~/.config/port/config.toml or --config (UNTRUSTED: declarative keys only; [paths]
+#               values must be absolute, without "..", and under /etc, /var or /run). $PORT_CONFIG is ignored.
+# Unknown keys (including anything command-like) are rejected.
+
+[ui]                          # all keys: allowed under sudo
+theme = "catppuccin-mocha"    # catppuccin-latte | gentoo | mono | custom (named color slots in theme.toml)
+animations = true
+show_package_details = true
+show_recent_output = true
+compact_install = true
+
+[update]                      # allowed under sudo
+sync = true
+eix_update = true
+deep = true
+newuse = true
+with_bdeps = false
+depclean = true
+preserved_rebuild = true
+changed_use = false           # --changed-use instead of --newuse (fewer rebuilds)
+keep_going = false            # --keep-going: continue past a failing package
+# backtrack = 30              # --backtrack=N (Portage default 10)
+
+[resolver]                    # allowed under sudo
+use_eix = true
+fuzzy_matching = true
+fuzzy_distance = 2            # 0-5
+auto_select_exact = true
+
+[output]                      # allowed under sudo
+quiet_build = true
+save_session_logs = true      # session logs: /var/log/port/ as root, $XDG_STATE_HOME/port/sessions otherwise
+timestamps = true
+
+[behavior]                    # allowed under sudo
+stop_on_failure = true
+confirm_removals = true
+elevation = "sudo"           # sudo | doas | none: dashboard actions that need root re-run through it
+auto_ask = true               # raw-emerge adds --ask to mutating commands lacking --ask/--pretend
+autounmask = true
+
+[binpkg]                      # allowed under sudo
+mode = "inherit"              # inherit | local | remote | local-only | remote-only
+
+[preflight]                   # allowed under sudo
+enabled = true                # read-only startup checks (dashboard and `port check` only)
+timeout_secs = 5              # per task; slow tasks show "unavailable"
+
+[interface]                   # allowed under sudo
+mouse = true                  # clicks/wheel; keyboard stays complete. Shift+click selects text
+larry = true                  # off automatically for --no-tui, --json, non-TTY, NO_COLOR
+notify = false                # notify-send after builds longer than 10 minutes
+
+[tuning]                      # allowed under sudo
+collect = false               # opt-in telemetry for `port tune` (tuning.jsonl in the state dir)
+
+[history]                     # allowed under sudo
+max_bytes = 4194304           # rotate history.jsonl -> history.jsonl.1 at this size
+
+# [paths]: from a user copy under sudo each value must be an absolute path under /etc, /var or /run.
+[paths]
+vdb = "/var/db/pkg"
+eix_cache = "/var/cache/eix/portage.eix"
+repos_dir = "/var/db/repos"
+portage_tmpdir = "/var/tmp/portage"
+emerge_log = "/var/log/emerge.log"
+etc_dir = "/etc"
+preserved_libs_registry = "/var/lib/portage/preserved_libs_registry"
+world_file = "/var/lib/portage/world"
+distdir = "/var/cache/distfiles"
+pkgdir = "/var/cache/binpkgs"
+log_dir = "/var/log/portage"
+boot_dir = "/boot"
+src_dir = "/usr/src"
+run_dir = "/run/port"            # port edit lock
+# state_dir = "/var/lib/port"  # default: /var/lib/port as root, $XDG_STATE_HOME/port otherwise
