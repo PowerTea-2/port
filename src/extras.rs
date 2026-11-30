@@ -469,6 +469,7 @@ pub fn config_schema() -> serde_json::Value {
             match (name.as_str(), k.as_str()) {
                 ("ui", "theme") => p["enum"] = json!(crate::config::THEMES),
                 ("behavior", "elevation") => p["enum"] = json!(["sudo", "doas", "none"]),
+                ("autounmask", "keywords") => p["enum"] = json!(["version", "package"]),
                 ("binpkg", "mode") => p["enum"] = json!(["inherit", "local", "remote", "local-only", "remote-only"]),
                 ("resolver", "fuzzy_distance") => p["maximum"] = json!(5),
                 ("paths", _) => p["description"] = json!("From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'"),

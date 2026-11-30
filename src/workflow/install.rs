@@ -1,16 +1,37 @@
-use super::{CommandStep, RunMode, Workflow};
+use super::{autounmask, CommandStep, RunMode, Workflow};
 use crate::backend::emerge;
 use crate::config::{BinpkgMode, Config};
 
+pub const STEP: &str = "Install packages";
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InstallOptions {
+    pub pretend: bool,
+    pub binpkg: BinpkgMode,
+    /// Rebuild packages that are already installed (otherwise `[install] noreplace` decides).
+    pub reinstall: bool,
+    /// Let port handle Portage's autounmask suggestions (Portage only prints them, never writes).
+    pub autounmask: bool,
+}
+
 /// One emerge invocation for all atoms, so Portage resolves them as a single transaction.
 pub fn build(atoms: &[String], cfg: &Config, pretend: bool, binpkg: BinpkgMode) -> Workflow {
-    let mut step = CommandStep::new(
-        "Install packages",
-        "emerge",
-        emerge::install(atoms, cfg.output.quiet_build, pretend, binpkg),
-    )
-    .note(&format!("Binary packages: {}", binpkg.describe()));
-    if !pretend {
+    build_with(atoms, cfg, &InstallOptions { pretend, binpkg, reinstall: true, autounmask: false })
+}
+
+pub fn build_with(atoms: &[String], cfg: &Config, o: &InstallOptions) -> Workflow {
+    let mut args = emerge::install(atoms, cfg.output.quiet_build, o.pretend, o.binpkg);
+    let at = args.iter().position(|a| !a.starts_with('-')).unwrap_or(args.len());
+    let mut extra: Vec<String> = Vec::new();
+    if cfg.install.noreplace && !o.reinstall {
+        extra.push("--noreplace".into());
+    }
+    if o.autounmask {
+        extra.extend(autounmask::SUGGEST_ONLY.iter().map(|s| s.to_string()));
+    }
+    args.splice(at..at, extra);
+    let mut step = CommandStep::new(STEP, "emerge", args).note(&format!("Binary packages: {}", o.binpkg.describe()));
+    if !o.pretend {
         step = step.root().mode(RunMode::Progress);
     }
     Workflow {

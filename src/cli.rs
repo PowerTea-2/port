@@ -267,8 +267,14 @@ pub struct AutounmaskArgs {
     /// Packages (names or atoms) to check
     pub packages: Vec<String>,
     /// Remove every block port previously added
-    #[arg(long, conflicts_with = "packages")]
+    #[arg(long, conflicts_with_all = ["packages", "list", "tidy"])]
     pub revert: bool,
+    /// Show every entry port has added (no root needed)
+    #[arg(long, conflicts_with_all = ["packages", "tidy"])]
+    pub list: bool,
+    /// Remove entries port added that no longer match any available or installed version
+    #[arg(long, conflicts_with = "packages")]
+    pub tidy: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -294,9 +300,12 @@ pub struct InstallArgs {
     /// Show what would be merged without merging
     #[arg(short, long)]
     pub pretend: bool,
-    /// Do not check for masks / needed config changes first
+    /// Do not offer Portage's keyword/USE/licence/mask changes after a failed attempt
     #[arg(long)]
     pub no_autounmask: bool,
+    /// Rebuild packages that are already installed (default: keep them, add to @world)
+    #[arg(long)]
+    pub reinstall: bool,
     #[command(flatten)]
     pub bin: BinpkgArgs,
 }

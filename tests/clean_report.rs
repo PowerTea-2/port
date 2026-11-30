@@ -9,6 +9,9 @@ use port_cli::workflow::clean_report as cr;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+/// Tests that run a fake `emerge` and tests that check "no emerge is running" must not overlap.
+static EMERGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Script(VecDeque<String>);
 impl Prompter for Script {
     fn ask(&mut self, _: &str) -> std::io::Result<Option<String>> {
@@ -98,6 +101,7 @@ fn running_kernel_is_never_listed_and_tier3_has_no_delete_path() {
 
 #[test]
 fn stale_dirs_skipped_while_emerge_runs() {
+    let _g = EMERGE.lock().unwrap_or_else(|e| e.into_inner());
     let (_d, ctx) = env();
     assert_eq!(cr::stale_tmp_dirs(&ctx.cfg.paths.portage_tmpdir, false).len(), 1);
     assert!(cr::stale_tmp_dirs(&ctx.cfg.paths.portage_tmpdir, true).is_empty());
@@ -105,6 +109,7 @@ fn stale_dirs_skipped_while_emerge_runs() {
 
 #[test]
 fn logs_listing_precedes_deletion_and_decline_changes_nothing() {
+    let _g = EMERGE.lock().unwrap_or_else(|e| e.into_inner());
     let (d, ctx) = env();
     let before = tree(d.path());
     let r = cmd_clean_logs(&ctx, &mut Script(["n".to_string()].into())).unwrap();
@@ -137,6 +142,7 @@ fn world_backup_copies_world_and_sets() {
 
 #[test]
 fn depclean_backs_up_world_before_and_keeps_it_after() {
+    let _g = EMERGE.lock().unwrap_or_else(|e| e.into_inner());
     use port_cli::commands::run_workflow;
     let (d, mut ctx) = env();
     std::fs::write(d.path().join("world"), "a/b\n").unwrap();

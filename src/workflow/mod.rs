@@ -3,6 +3,7 @@
 pub mod autounmask;
 pub mod check;
 pub mod clean_report;
+pub mod diagnose;
 pub mod cleanup;
 pub mod group;
 pub mod history;
@@ -102,6 +103,31 @@ impl CommandStep {
     }
 }
 
+impl Workflow {
+    /// The same workflow starting at step `name` (steps before it already succeeded); dependencies
+    /// on dropped steps are removed. Unchanged when no step has that name.
+    pub fn resume_from(mut self, name: &str) -> Self {
+        if let Some(i) = self.steps.iter().position(|s| s.name == name) {
+            let dropped: Vec<String> = self.steps.drain(..i).map(|s| s.name).collect();
+            for s in &mut self.steps {
+                s.depends_on.retain(|d| !dropped.contains(d));
+            }
+        }
+        self
+    }
+
+    /// Adds `arg` to step `name` (before its package arguments), replacing an existing `--opt=` value.
+    pub fn with_arg(mut self, name: &str, arg: &str) -> Self {
+        if let Some(s) = self.steps.iter_mut().find(|s| s.name == name) {
+            let key = arg.split('=').next().unwrap_or(arg).to_string();
+            s.arguments.retain(|a| a.split('=').next() != Some(key.as_str()));
+            let at = s.arguments.iter().position(|a| !a.starts_with('-')).unwrap_or(s.arguments.len());
+            s.arguments.insert(at, arg.to_string());
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Workflow {
     pub name: String,
@@ -141,6 +167,11 @@ pub struct WorkflowReport {
 }
 
 impl WorkflowReport {
+    /// Name of the first step that failed.
+    pub fn first_failed(&self) -> Option<&str> {
+        self.steps.iter().find(|s| matches!(s.status, StepStatus::Failed(_))).map(|s| s.name.as_str())
+    }
+
     pub fn status_of(&self, name: &str) -> Option<&StepStatus> {
         self.steps.iter().find(|s| s.name == name).map(|s| &s.status)
     }

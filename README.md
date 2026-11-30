@@ -65,7 +65,7 @@ and auto-selected only when unambiguous: one exact name, or one confident lone m
 else gives a numbered prompt (`1`, `1,2,3`, `r` refine, `q` cancel). No match never guesses.
 Without eix, atoms still work and `port` says fuzzy resolution needs `app-portage/eix`.
 A stale/missing eix index (a repo synced after the index was built) triggers a warning.
-Masks, keywords and USE are never changed.
+Masks, keywords and USE are only changed through the reviewed autounmask flow below.
 
 ### Compact installation screen
 World updates, installs and preserved rebuilds run emerge (with `--ask` kept, and
@@ -285,13 +285,41 @@ repository/keyword/mask status; unknown attributes degrade to "unknown"), the `e
 option spelling, and the exact Portage progress/error lines parsed by the compact screen.
 
 ## Masks and autounmask
-`port emerge` first asks Portage (read-only `emerge --pretend --autounmask=y`) whether keyword,
-USE, license or mask changes are needed. If so, it prints the exact lines and target files, asks,
-and only then appends them in a marked block (`# >>> port autounmask ...`) to
-`/etc/portage/package.{accept_keywords,use,license,unmask}` (a `port-autounmask` file when the path is a
-directory, or appended to the file when it is a plain file). Declining aborts with nothing changed.
-`sudo port autounmask <pkgs>` does the check alone; `sudo port autounmask --revert` removes every
-block port added. Disable with `--no-autounmask` or `behavior.autounmask = false`.
+Install and update are reactive: `port` reads the output of the run that already failed, so a
+normal install costs no extra dependency calculation.
+
+- emerge runs with `--autounmask=y --autounmask-write=n`: Portage prints what it needs but never
+  writes `._cfg` files or asks its own "add these changes?" question, so there is one prompt, from `port`.
+- `port` shows the exact lines and files, flags risky ones (`package.mask` unmasks with the
+  developers' reason, `**` live/unkeyworded ebuilds, licences to accept), asks, appends them in a marked
+  block (`# >>> port autounmask ...`) and **resumes at the step that failed** (an update does not sync again).
+- Entries already granted anywhere in Portage's config (any file under `package.*/`, unversioned
+  `cat/pkg ~amd64` covers `=cat/pkg-1.2 ~amd64`) are not written again.
+- `[autounmask] keywords = "package"` writes `cat/pkg ~amd64` instead of `=cat/pkg-1.2 ~amd64`, so the
+  next version bump needs no new change (`**` entries always stay versioned).
+- `[autounmask] auto_apply = true` (only from `/etc/port/config.toml`) applies routine changes
+  (`~arch`, USE, licence) without asking; masks and `**` are always confirmed.
+
+```bash
+port autounmask --list          # everything port has added
+sudo port autounmask --tidy     # drop entries whose version is gone from the tree and not installed
+sudo port autounmask --revert   # remove every block port added
+sudo port autounmask <pkgs>     # check in advance, without installing
+```
+Disable with `--no-autounmask` or `behavior.autounmask = false`.
+
+## When Portage fails: plain explanations
+After a failure that autounmask cannot fix, `port` explains Portage's output and names the next step
+(`[install] explain_failures`, default on). Recognised: package not found (search, sync, overlay hint),
+binary-only mode without a binary, every version masked (EAPI too new → update Portage first; profile
+masks), REQUIRED_USE (with a ready `package.use` line), slot conflicts and skipped updates (offers one
+retry of the failed step with `--backtrack=100`), blockers (names the package in the way), circular
+dependencies, fetch failures and fetch restriction, checksum mismatches, build failures (phase, build.log,
+out-of-memory → fewer jobs, disk full). Unrecognised output gets no guess.
+
+## Already-installed packages
+`port install` adds `--noreplace` (`[install] noreplace`, default on): a package that is already installed
+is added to @world and not rebuilt, and `port` says so. `--reinstall` rebuilds anyway.
 
 ## Binary packages (v0.2)
 Portage does all binary work; `port` only adds its native flags.
@@ -317,7 +345,7 @@ The selected policy is shown before and during the operation (dashboard: `B` cyc
 screen labels a package "binary" only when Portage itself printed `Emerging binary`. `binpkg status` asks
 `portageq envvar` for PKGDIR / BINPKG_FORMAT / PORTAGE_BINHOST / FEATURES / EMERGE_DEFAULT_OPTS, reads
 `/etc/portage/binrepos.conf` (simple INI), and redacts user info and secret-looking query values.
-Autounmask is now reactive: it reads the output of an install that already failed, so no extra
+Autounmask is reactive: it reads the output of an install that already failed, so no extra
 `--pretend` runs happen (`port autounmask <pkg>` is the only explicit probe).
 
 ## Rebuild with temporary flags (v0.3)

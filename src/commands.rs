@@ -37,6 +37,8 @@ pub struct RealRunner<'a> {
     theme: Theme,
     mode: UiMode,
     pub last_lines: Vec<String>,
+    /// Output of the first step (or precheck) that failed: what diagnosis and autounmask read.
+    pub failed_lines: Option<Vec<String>>,
 }
 
 impl<'a> RealRunner<'a> {
@@ -53,6 +55,7 @@ impl<'a> RealRunner<'a> {
             theme: load_theme(ctx),
             mode: ui::detect_ui_mode(ctx.no_tui, ctx.cfg.ui.compact_install),
             last_lines: Vec::new(),
+            failed_lines: None,
         }
     }
     pub fn log_path(&self) -> Option<String> {
@@ -82,6 +85,9 @@ impl StepRunner for RealRunner<'_> {
         if let Some(t) = tuning {
             self.finish_tuning(t, &outcome);
         }
+        if matches!(outcome, StepOutcome::Failed(_)) && self.failed_lines.is_none() {
+            self.failed_lines = Some(self.last_lines.clone());
+        }
         if let Some(b) = backups {
             let missing: Vec<_> = b.iter().filter(|p| !p.exists()).collect();
             if !missing.is_empty() {
@@ -93,9 +99,11 @@ impl StepRunner for RealRunner<'_> {
 
     fn capture(&mut self, program: &str, args: &[String]) -> Result<(i32, String), String> {
         // PTY so Portage prints exactly what it would on a terminal; read-only commands only.
-        run_headless(&self.ctx.exec, program, args, &[], None)
-            .map(|r| (r.code, r.lines.join("\n")))
-            .map_err(|e| e.to_string())
+        let r = run_headless(&self.ctx.exec, program, args, &[], None).map_err(|e| e.to_string())?;
+        if r.code != 0 && self.failed_lines.is_none() {
+            self.failed_lines = Some(r.lines.clone());
+        }
+        Ok((r.code, r.lines.join("\n")))
     }
 
     fn confirm(&mut self, prompt: &str) -> bool {
@@ -255,33 +263,105 @@ pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
     if let Some(p) = &log {
         println!("Session log: {p}");
     }
-    Ok(WfResult { code: report.exit_code(), lines: std::mem::take(&mut runner.last_lines), log, report })
+    let lines = runner.failed_lines.take().unwrap_or_else(|| std::mem::take(&mut runner.last_lines));
+    Ok(WfResult { code: report.exit_code(), lines, log, report })
 }
 
-/// Runs a workflow; when it fails and Portage's own output asks for config changes
-/// (keyword/USE/license/mask), shows them, asks, applies, and retries. No extra probes.
+fn yes(p: &mut dyn Prompter, q: &str) -> Result<bool> {
+    Ok(p.ask(q)?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes")))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    Applied,
+    Declined,
+    /// Portage asked for nothing that is not already configured.
+    Nothing,
+}
+
+/// Shows the config changes Portage asked for (with warnings for risky ones), then applies them
+/// after confirmation, or directly for routine changes when `[autounmask] auto_apply` is on.
+pub fn offer_changes(ctx: &Ctx, changes: &[autounmask::Change], p: &mut dyn Prompter, question: &str) -> Result<Consent> {
+    let plans = autounmask::plan_scoped(&portage_dir(ctx), changes, ctx.cfg.autounmask.keywords);
+    if plans.is_empty() {
+        return Ok(Consent::Nothing);
+    }
+    let auto = ctx.cfg.autounmask.auto_apply && autounmask::is_routine(changes);
+    p.say(if auto {
+        "\nPortage needs these configuration changes; applying them ([autounmask] auto_apply):\n"
+    } else {
+        "\nPortage needs these configuration changes to proceed (nothing has been written yet):\n"
+    });
+    p.say(&autounmask::render(&plans));
+    p.say("They are added inside a marked block; undo any time with:  sudo port autounmask --revert");
+    if dry_run() {
+        p.say("Dry run: nothing was written.");
+        return Ok(Consent::Declined);
+    }
+    if !auto && !yes(p, question)? {
+        return Ok(Consent::Declined);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    autounmask::apply(&plans, now).map_err(|e| anyhow::anyhow!("writing configuration: {e}"))?;
+    Ok(Consent::Applied)
+}
+
+/// Runs a workflow and, when it fails, reads the output of the run that already failed (no
+/// extra dependency calculation):
+/// - config changes Portage asks for (keyword/USE/licence/mask) are shown, confirmed, applied,
+///   and the workflow resumes at the failed step;
+/// - otherwise the failure is explained in plain words, and safe retries (a deeper
+///   `--backtrack` for slot conflicts) are offered.
 pub fn run_with_autounmask(ctx: &Ctx, build: &dyn Fn() -> Workflow, enabled: bool, p: &mut dyn Prompter) -> Result<WfResult> {
+    let mut resume: Option<String> = None;
+    let mut extra: Vec<(String, String)> = Vec::new();
     let mut rounds = 0;
     loop {
-        let r = run_workflow_ex(ctx, &build())?;
-        if r.code == 0 || !enabled || !ctx.cfg.behavior.autounmask || rounds >= 4 {
+        let mut wf = build();
+        if let Some(s) = &resume {
+            wf = wf.resume_from(s);
+        }
+        for (step, arg) in &extra {
+            wf = wf.with_arg(step, arg);
+        }
+        let r = run_workflow_ex(ctx, &wf)?;
+        if r.code == 0 || dry_run() || rounds >= 5 {
             return Ok(r);
         }
-        let plans = autounmask::plan(&portage_dir(ctx), &autounmask::parse(&r.lines));
-        if plans.is_empty() {
+        let Some(failed) = r.report.first_failed().map(String::from) else { return Ok(r) };
+        if enabled && ctx.cfg.behavior.autounmask {
+            match offer_changes(ctx, &autounmask::parse(&r.lines), p, "Apply these changes and retry? [y/N] ")? {
+                Consent::Applied => {
+                    println!("Applied. Retrying '{failed}'...\n");
+                    resume = Some(failed);
+                    rounds += 1;
+                    continue;
+                }
+                Consent::Declined => {
+                    println!("Nothing was changed.");
+                    return Ok(r);
+                }
+                Consent::Nothing => {}
+            }
+        }
+        if !ctx.cfg.install.explain_failures {
             return Ok(r);
         }
-        p.say("\nPortage needs these configuration changes to proceed (nothing has been written yet):\n");
-        p.say(&autounmask::render(&plans));
-        p.say("They are added inside a marked block; undo any time with:  sudo port autounmask --revert");
-        let yes = p.ask("Apply these changes and retry? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"));
-        if !yes {
-            println!("Nothing was changed.");
+        let args = wf.steps.iter().find(|s| s.name == failed).map(|s| s.arguments.clone()).unwrap_or_default();
+        let ds = workflow::diagnose::analyze(&r.lines, &args);
+        if ds.is_empty() {
             return Ok(r);
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        autounmask::apply(&plans, now).map_err(|e| anyhow::anyhow!("writing configuration: {e}"))?;
-        rounds += 1;
+        p.say(&format!("\nWhat went wrong:{}", workflow::diagnose::render(&ds)));
+        if let Some(workflow::diagnose::Retry::Backtrack(n)) = ds.iter().find_map(|d| d.retry.clone()) {
+            if yes(p, &format!("\nRetry '{failed}' with --backtrack={n}? [y/N] "))? {
+                extra.push((failed.clone(), format!("--backtrack={n}")));
+                resume = Some(failed);
+                rounds += 1;
+                continue;
+            }
+        }
+        return Ok(r);
     }
 }
 
@@ -321,8 +401,16 @@ fn resolve(ctx: &Ctx, queries: &[String], installed_only: bool, p: &mut dyn Prom
 pub fn cmd_update(ctx: &Ctx, a: &UpdateArgs) -> Result<i32> {
     let opts = update::UpdateOptions { pretend: a.pretend, no_clean: a.no_clean, with_bdeps: a.with_bdeps, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode) };
     let tools = update::Tools { emaint: ctx.exec.which("emaint").is_some() };
-    let wf = update::build(&ctx.cfg, &opts, &tools);
-    let code = run_workflow(ctx, &wf)?;
+    let smart = !a.pretend && ctx.cfg.behavior.autounmask;
+    let build = || {
+        let wf = update::build(&ctx.cfg, &opts, &tools);
+        if smart {
+            autounmask::SUGGEST_ONLY.iter().fold(wf, |wf, arg| wf.with_arg(update::WORLD, arg))
+        } else {
+            wf
+        }
+    };
+    let code = run_with_autounmask(ctx, &build, smart, &mut StdioPrompter)?.code;
     if code == 0 && !a.pretend && !dry_run() && ctx.cfg.preflight.enabled {
         for l in post_update_checklist(ctx) {
             println!("{l}");
@@ -358,6 +446,11 @@ pub fn post_update_checklist(ctx: &Ctx) -> Vec<String> {
 }
 
 pub fn cmd_install(ctx: &Ctx, packages: &[String], pretend: bool, no_autounmask: bool, binpkg: BinpkgMode, p: &mut dyn Prompter) -> Result<i32> {
+    cmd_install_opts(ctx, packages, &install::InstallOptions { pretend, binpkg, reinstall: false, autounmask: !no_autounmask }, p)
+}
+
+pub fn cmd_install_opts(ctx: &Ctx, packages: &[String], o: &install::InstallOptions, p: &mut dyn Prompter) -> Result<i32> {
+    let pretend = o.pretend;
     if !pretend {
         require_root(ctx.euid, "install", &format!("install {}", packages.join(" ")))?;
     }
@@ -372,10 +465,26 @@ pub fn cmd_install(ctx: &Ctx, packages: &[String], pretend: bool, no_autounmask:
         },
     };
     println!("Installing: {}", atoms.join(" "));
+    if ctx.cfg.install.noreplace && !o.reinstall {
+        let installed = vdb::scan(&ctx.cfg.paths.vdb);
+        let have: Vec<String> = atoms
+            .iter()
+            .filter(|a| !a.starts_with(|c: char| "=<>~@".contains(c)))
+            .filter_map(|a| {
+                let v = vdb::versions_of(&installed, a);
+                (!v.is_empty()).then(|| format!("{a} ({})", v.join(", ")))
+            })
+            .collect();
+        if !have.is_empty() {
+            println!("Already installed (kept as is; added to @world if missing): {}", have.join(", "));
+            println!("  To rebuild anyway:  sudo port install --reinstall {}", packages.join(" "));
+        }
+    }
     // Autounmask is reactive: it reads the output of the run that already failed,
     // so a normal install costs no extra dependency calculation.
-    let wf = || install::build(&atoms, &ctx.cfg, pretend, binpkg);
-    Ok(run_with_autounmask(ctx, &wf, !pretend && !no_autounmask, p)?.code)
+    let opts = install::InstallOptions { autounmask: o.autounmask && !pretend && ctx.cfg.behavior.autounmask, ..*o };
+    let wf = || install::build_with(&atoms, &ctx.cfg, &opts);
+    Ok(run_with_autounmask(ctx, &wf, opts.autounmask, p)?.code)
 }
 
 pub fn cmd_remove(ctx: &Ctx, a: &RemoveArgs, p: &mut dyn Prompter) -> Result<i32> {
@@ -753,7 +862,12 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
     match cli.command {
         None => run_dashboard(ctx),
         Some(Command::Update(a)) => cmd_update(ctx, &a),
-        Some(Command::Emerge(a)) => cmd_install(ctx, &a.packages, a.pretend, a.no_autounmask, a.bin.resolve(ctx.cfg.binpkg.mode), &mut p),
+        Some(Command::Emerge(a)) => cmd_install_opts(
+            ctx,
+            &a.packages,
+            &install::InstallOptions { pretend: a.pretend, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode), reinstall: a.reinstall, autounmask: !a.no_autounmask },
+            &mut p,
+        ),
         Some(Command::Remove(a)) => cmd_remove(ctx, &a, &mut p),
         Some(Command::Search(a)) => cmd_search(ctx, &a),
         Some(Command::Info(a)) => cmd_info(ctx, &a, &mut p),
@@ -820,35 +934,77 @@ fn portage_dir(ctx: &Ctx) -> std::path::PathBuf {
 /// them only after confirmation. Returns false when the user declines or nothing can proceed.
 pub fn ensure_unmasked(ctx: &Ctx, atoms: &[String], p: &mut dyn Prompter) -> Result<bool> {
     require_tool(&ctx.exec, "emerge", "Portage is required.")?;
-    let pd = portage_dir(ctx);
     for _round in 0..5 {
         let r = run_headless(&ctx.exec, "emerge", &autounmask::preview_args(atoms), &[], None)?;
         let changes = autounmask::parse(&r.lines);
         if changes.is_empty() {
+            if r.code != 0 && ctx.cfg.install.explain_failures {
+                let ds = workflow::diagnose::analyze(&r.lines, &[]);
+                if !ds.is_empty() {
+                    p.say(&format!("\nPortage cannot install this, and no config change would help:{}", workflow::diagnose::render(&ds)));
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         }
-        let plans = autounmask::plan(&pd, &changes);
-        if plans.is_empty() {
-            p.say("Portage still reports needed changes, but they are already present in your config. Not changing anything.");
-            return Ok(true);
+        match offer_changes(ctx, &changes, p, "Apply these changes? [y/N] ")? {
+            Consent::Nothing => {
+                p.say("Portage still reports needed changes, but they are already present in your config. Not changing anything.");
+                return Ok(true);
+            }
+            Consent::Declined => return Ok(false),
+            Consent::Applied => p.say("Applied. Re-checking..."),
         }
-        p.say("Portage needs these configuration changes to proceed (nothing has been written yet):\n");
-        p.say(&autounmask::render(&plans));
-        p.say("They are added inside a marked block; undo any time with:  sudo port autounmask --revert");
-        let yes = p.ask("Apply these changes? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"));
-        if !yes {
-            return Ok(false);
-        }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        autounmask::apply(&plans, now).map_err(|e| anyhow::anyhow!("writing configuration: {e}"))?;
-        p.say("Applied. Re-checking...");
     }
     Ok(true)
 }
 
 pub fn cmd_autounmask(ctx: &Ctx, a: &AutounmaskArgs, p: &mut dyn Prompter) -> Result<i32> {
-    require_root(ctx.euid, "autounmask", &if a.revert { "autounmask --revert".into() } else { format!("autounmask {}", a.packages.join(" ")) })?;
+    if !a.list {
+        require_root(ctx.euid, "autounmask", &if a.revert { "autounmask --revert".into() } else if a.tidy { "autounmask --tidy".into() } else { format!("autounmask {}", a.packages.join(" ")) })?;
+    }
     let pd = portage_dir(ctx);
+    if a.list {
+        let found = autounmask::list_entries(&pd);
+        if found.is_empty() {
+            println!("No port autounmask entries under {}.", pd.display());
+        }
+        for (f, entries) in &found {
+            println!("{}:", f.display());
+            for e in entries {
+                println!("  {e}");
+            }
+        }
+        return Ok(0);
+    }
+    if a.tidy {
+        let roots = autounmask::repo_roots(&pd, &ctx.cfg.paths.repos_dir);
+        let vdb = ctx.cfg.paths.vdb.clone();
+        let stale = |e: &str| autounmask::is_stale(e, &roots, &vdb);
+        let found = autounmask::tidy(&pd, &stale, false)?;
+        if found.is_empty() {
+            println!("Nothing to tidy: every entry port added still matches an available or installed package.");
+            return Ok(0);
+        }
+        println!("Entries port added that no longer match any available or installed version:");
+        for (f, entries) in &found {
+            println!("  {}:", f.display());
+            for e in entries {
+                println!("    {e}");
+            }
+        }
+        if dry_run() {
+            println!("Dry run: nothing was changed.");
+            return Ok(0);
+        }
+        if !yes(p, "Remove these entries? [y/N] ")? {
+            println!("Nothing was changed.");
+            return Ok(crate::exitcode::CANCELLED);
+        }
+        autounmask::tidy(&pd, &stale, true)?;
+        println!("Removed.");
+        return Ok(0);
+    }
     if a.revert {
         let found = autounmask::find_blocks(&pd);
         if found.is_empty() {
@@ -867,7 +1023,7 @@ pub fn cmd_autounmask(ctx: &Ctx, a: &AutounmaskArgs, p: &mut dyn Prompter) -> Re
         return Ok(0);
     }
     if a.packages.is_empty() {
-        anyhow::bail!("give packages to check, or use --revert");
+        anyhow::bail!("give packages to check, or use --list, --tidy or --revert");
     }
     let atoms = resolve(ctx, &a.packages, false, p)?;
     Ok(if ensure_unmasked(ctx, &atoms, p)? {

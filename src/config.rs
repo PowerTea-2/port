@@ -327,6 +327,33 @@ pub struct TuningConfig {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
+pub struct AutounmaskConfig {
+    /// "version" (exactly what Portage proposes) or "package" (`cat/pkg ~arch`: follow testing
+    /// for that package, so a version bump needs no new change). `**` entries stay versioned.
+    pub keywords: crate::workflow::autounmask::KeywordScope,
+    /// Apply routine changes (~arch keywords, USE, licences) without asking; they are still shown.
+    /// package.mask unmasks and `**` keywords are always confirmed. Only honoured from the
+    /// root-owned /etc/port/config.toml when running under sudo.
+    pub auto_apply: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstallConfig {
+    /// `--noreplace`: packages that are already installed are added to @world, not rebuilt
+    /// (`port install --reinstall` rebuilds them anyway).
+    pub noreplace: bool,
+    /// After a failure, explain Portage's output in plain words and offer safe retries.
+    pub explain_failures: bool,
+}
+impl Default for InstallConfig {
+    fn default() -> Self {
+        Self { noreplace: true, explain_failures: true }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub ui: UiConfig,
     pub update: UpdateConfig,
@@ -339,6 +366,8 @@ pub struct Config {
     pub preflight: PreflightConfig,
     pub tuning: TuningConfig,
     pub interface: InterfaceConfig,
+    pub autounmask: AutounmaskConfig,
+    pub install: InstallConfig,
 }
 
 impl Config {
@@ -459,6 +488,11 @@ impl Config {
         if let Some(d) = &p.state_dir {
             all.push(("paths.state_dir", d));
         }
+        if self.autounmask.auto_apply {
+            return Err(PortError::Config(
+                "autounmask.auto_apply is not allowed in a user-writable config used under sudo (set it in /etc/port/config.toml)".into(),
+            ));
+        }
         let d = PathsConfig::default();
         let defaults: [&Path; 2] = [&d.boot_dir, &d.src_dir];
         for (key, path) in all {
@@ -495,13 +529,15 @@ impl Config {
              [update]\nsync = {}\neix_update = {}\ndeep = {}\nnewuse = {}\nwith_bdeps = {}\ndepclean = {}\npreserved_rebuild = {}\nchanged_use = {}\nkeep_going = {}\n\n\
              [resolver]\nuse_eix = {}\nfuzzy_matching = {}\nfuzzy_distance = {}\nauto_select_exact = {}\n\n\
              [output]\nquiet_build = {}\nsave_session_logs = {}\ntimestamps = {}\n\n\
-             [behavior]\nstop_on_failure = {}\nconfirm_removals = {}\nautounmask = {}\n\n[binpkg]\nmode = {:?}\n\n[history]\nmax_bytes = {}\n",
+             [behavior]\nstop_on_failure = {}\nconfirm_removals = {}\nautounmask = {}\n\n[autounmask]\nkeywords = {:?}\nauto_apply = {}\n\n[install]\nnoreplace = {}\nexplain_failures = {}\n\n[binpkg]\nmode = {:?}\n\n[history]\nmax_bytes = {}\n",
             self.ui.theme, self.ui.animations, self.ui.show_package_details, self.ui.show_recent_output,
             self.ui.compact_install, self.update.sync, self.update.eix_update, self.update.deep,
             self.update.newuse, self.update.with_bdeps, self.update.depclean, self.update.preserved_rebuild, self.update.changed_use, self.update.keep_going,
             self.resolver.use_eix, self.resolver.fuzzy_matching, self.resolver.fuzzy_distance,
             self.resolver.auto_select_exact, self.output.quiet_build, self.output.save_session_logs,
-            self.output.timestamps, self.behavior.stop_on_failure, self.behavior.confirm_removals, self.behavior.autounmask, self.binpkg.mode.name(), self.history.max_bytes
+            self.output.timestamps, self.behavior.stop_on_failure, self.behavior.confirm_removals, self.behavior.autounmask,
+            match self.autounmask.keywords { crate::workflow::autounmask::KeywordScope::Version => "version", crate::workflow::autounmask::KeywordScope::Package => "package" },
+            self.autounmask.auto_apply, self.install.noreplace, self.install.explain_failures, self.binpkg.mode.name(), self.history.max_bytes
         )
     }
 }

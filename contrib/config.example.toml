@@ -41,7 +41,15 @@ stop_on_failure = true
 confirm_removals = true
 elevation = "sudo"           # sudo | doas | none: dashboard actions that need root re-run through it
 auto_ask = true               # raw-emerge adds --ask to mutating commands lacking --ask/--pretend
-autounmask = true
+autounmask = true              # offer Portage's keyword/USE/licence/mask suggestions after a failed install
+
+[autounmask]                  # keywords: allowed under sudo; auto_apply: /etc/port/config.toml only
+keywords = "version"          # version (=cat/pkg-1.2 ~amd64) | package (cat/pkg ~amd64: follow testing)
+auto_apply = false            # apply routine changes (~arch, USE, licence) without asking; masks and ** always ask
+
+[install]                     # allowed under sudo
+noreplace = true              # already-installed packages are added to @world, not rebuilt (--reinstall overrides)
+explain_failures = true       # explain Portage errors in plain words and offer safe retries (e.g. --backtrack)
 
 [binpkg]                      # allowed under sudo
 mode = "inherit"              # inherit | local | remote | local-only | remote-only

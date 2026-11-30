@@ -2,6 +2,24 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "autounmask": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_apply": {
+          "default": false,
+          "type": "boolean"
+        },
+        "keywords": {
+          "default": "version",
+          "enum": [
+            "version",
+            "package"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "behavior": {
       "additionalProperties": false,
       "properties": {
@@ -16,6 +34,15 @@
         "confirm_removals": {
           "default": true,
           "type": "boolean"
+        },
+        "elevation": {
+          "default": "sudo",
+          "enum": [
+            "sudo",
+            "doas",
+            "none"
+          ],
+          "type": "string"
         },
         "stop_on_failure": {
           "default": true,
@@ -48,6 +75,20 @@
           "default": 4194304,
           "minimum": 0,
           "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "install": {
+      "additionalProperties": false,
+      "properties": {
+        "explain_failures": {
+          "default": true,
+          "type": "boolean"
+        },
+        "noreplace": {
+          "default": true,
+          "type": "boolean"
         }
       },
       "type": "object"

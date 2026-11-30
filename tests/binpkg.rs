@@ -201,3 +201,72 @@ fn workflow_step_notes_do_not_change_execution() {
     let w = install::build(&v(&["a/b"]), &Config::default(), false, BinpkgMode::Local);
     assert!(execute(&w, &mut R).unwrap().complete());
 }
+
+#[test]
+fn install_asks_portage_for_suggestions_only_and_keeps_installed_packages() {
+    let a = install::build_with(&v(&["a/b"]), &Config::default(), &install::InstallOptions { autounmask: true, ..Default::default() }).steps[0].arguments.clone();
+    assert_eq!(a, v(&["--ask", "--verbose", "--quiet-build=y", "--noreplace", "--autounmask=y", "--autounmask-write=n", "a/b"]));
+    let r = install::build_with(&v(&["a/b"]), &Config::default(), &install::InstallOptions { reinstall: true, ..Default::default() }).steps[0].arguments.clone();
+    assert!(!r.contains(&"--noreplace".to_string()) && !r.iter().any(|x| x.starts_with("--autounmask")));
+}
+
+#[test]
+fn autounmask_retry_resumes_at_the_failed_step_of_an_update() {
+    use port_cli::commands::cmd_update;
+    use port_cli::cli::UpdateArgs;
+    let d = tempfile::tempdir().unwrap();
+    let (bin, etc) = (d.path().join("bin"), d.path().join("etc"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(etc.join("portage")).unwrap();
+    let calls = d.path().join("calls");
+    let kw = etc.join("portage/package.accept_keywords/port-autounmask");
+    write_script(&bin, "emaint", &format!("echo emaint \"$@\" >> '{}'", calls.display()));
+    write_script(
+        &bin,
+        "emerge",
+        &format!(
+            "echo emerge \"$@\" >> '{c}'\ncase \"$*\" in *@world*) if [ ! -e '{k}' ]; then echo 'The following keyword changes are necessary to proceed:'; echo '=a/b-2 ~amd64'; echo; exit 1; fi;; esac\nexit 0",
+            c = calls.display(),
+            k = kw.display()
+        ),
+    );
+    let mut ctx = mock_ctx(&bin, &etc);
+    ctx.cfg.update.eix_update = false;
+    ctx.cfg.update.depclean = false;
+    ctx.cfg.update.preserved_rebuild = false;
+    // cmd_update reads answers from stdin; auto_apply lets the routine keyword change through.
+    ctx.cfg.autounmask.auto_apply = true;
+    assert_eq!(cmd_update(&ctx, &UpdateArgs::default()).unwrap(), 0);
+    let log = std::fs::read_to_string(&calls).unwrap();
+    let l: Vec<&str> = log.lines().collect();
+    assert_eq!(l.len(), 3, "sync once, @world twice:\n{log}");
+    assert!(l[0].starts_with("emaint"));
+    assert!(l[1].contains("--autounmask-write=n") && l[2].contains("@world"));
+    assert!(std::fs::read_to_string(&kw).unwrap().contains("=a/b-2 ~amd64"));
+}
+
+#[test]
+fn slot_conflict_offers_a_deeper_backtrack() {
+    let d = tempfile::tempdir().unwrap();
+    let (bin, etc) = (d.path().join("bin"), d.path().join("etc"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(etc.join("portage")).unwrap();
+    let calls = d.path().join("calls");
+    write_script(
+        &bin,
+        "emerge",
+        &format!(
+            "echo \"$@\" >> '{}'\ncase \"$*\" in *--backtrack=100*) exit 0;; esac\necho '!!! Multiple package instances within a single package slot have been pulled'\nexit 1",
+            calls.display()
+        ),
+    );
+    let ctx = mock_ctx(&bin, &etc);
+    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["y".to_string()]))).unwrap(), 0);
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.lines().nth(1).unwrap().contains("--backtrack=100 a/b"), "{log}");
+    // declined: one run, failure code kept
+    std::fs::remove_file(&calls).unwrap();
+    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["n".to_string()]))).unwrap(), 1);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+}
