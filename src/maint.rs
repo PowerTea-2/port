@@ -604,9 +604,12 @@ pub fn cmd_cpuflags(ctx: &Ctx) -> Result<i32> {
             }
         }
     }
-    println!("\nport does not edit make.conf or package.use for this. To apply it yourself:");
-    println!("  echo '{line}' | sudo tee /etc/portage/package.use/00cpu-flags");
-    println!("then rebuild what uses them:  sudo port update   (--newuse picks the change up)");
+    let matches = current.is_some() && add.is_empty() && drop.is_empty();
+    if !matches {
+        println!("\nport does not edit make.conf or package.use for this. To apply it yourself:");
+        println!("  echo '{line}' | sudo tee /etc/portage/package.use/00cpu-flags");
+        println!("then rebuild what uses them:  sudo port update   (--newuse picks the change up)");
+    }
     record(ctx, "cpuflags", &format!("{name}: {} suggested, {} missing", flags.len(), add.len()), 0);
     Ok(0)
 }
