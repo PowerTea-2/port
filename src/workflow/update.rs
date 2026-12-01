@@ -16,8 +16,12 @@ pub struct UpdateOptions {
     pub binpkg: BinpkgMode,
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct Tools {
     pub emaint: bool,
+    /// A postsync hook already runs eix-update after each sync (eix installs one): then the
+    /// separate "Refresh eix index" step would only do the same work twice.
+    pub eix_by_sync_hook: bool,
 }
 
 pub fn build(cfg: &Config, opts: &UpdateOptions, tools: &Tools) -> Workflow {
@@ -39,8 +43,10 @@ pub fn build(cfg: &Config, opts: &UpdateOptions, tools: &Tools) -> Workflow {
     let sync_enabled = cfg.update.sync;
     if sync_enabled {
         let (prog, args) = emaint::sync_command(tools.emaint);
-        wf.steps.push(CommandStep::new(SYNC, &prog, args).root());
-        if cfg.update.eix_update {
+        // Sync output (and any postsync hook output, e.g. eix-update) goes to the session log;
+        // a per-repository summary is printed.
+        wf.steps.push(CommandStep::new(SYNC, &prog, args).root().mode(RunMode::Summarized));
+        if cfg.update.eix_update && !tools.eix_by_sync_hook {
             wf.steps.push(CommandStep::new(EIX, "eix-update", vec![]).root().after(SYNC).optional().mode(RunMode::Summarized));
         }
     }

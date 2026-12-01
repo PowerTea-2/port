@@ -362,19 +362,28 @@ Other recognised cases: package not found (search, sync, overlay hint), binary-o
 binary, every version masked (EAPI too new → update Portage first; profile masks), REQUIRED_USE (with a
 ready `package.use` line), circular dependencies, fetch failures and fetch restriction, checksum mismatches.
 
-## Quiet eix refresh
-During `port update`, `eix-update` output goes to the session log only. Afterwards port prints the
-database size and, if eix could not read some ebuilds, a summary grouped by repository and reason, e.g.
+## Quiet sync and eix refresh
+During `port update` and `port sync`, the output of the sync (including postsync hooks such as eix's,
+which run `eix-update`) and of `eix-update` goes to the session log only. Afterwards port prints the
+repositories synced (and any that failed), the eix database size and, if eix could not read some
+ebuilds, every affected package grouped by repository and reason, versions folded:
 
-    eix could not read 6 ebuild(s); they are broken in their repository (not caused by your system or port):
-      wayland-desktop: 6 ebuild(s)
-        cmake: EAPI 7 not supported: gui-desq/util-splash-9999, ...
-        No supported implementation in PYTHON_COMPAT.: gui-wm/newm-0.3a, gui-wm/newm-9999
+    synced: gentoo, wayland-desktop, steam-overlay, hyproverlay, guru
+    eix index refreshed: Database contains 21997 packages in 189 categories
+    eix could not read 33 ebuild(s); they are broken in their repository (not caused by your system or port):
+      wayland-desktop: 33 ebuild(s)
+        cmake: EAPI 7 not supported
+          gui-desq/desq-session (0_p20210228, 9999)
+          ...
+        No supported implementation in PYTHON_COMPAT.
+          gui-wm/newm (0.3a, 9999)
       These packages cannot be installed from there as they are. If you do not use that repository:
         sudo eselect repository disable wayland-desktop
 
-This happens with overlays that ship no metadata cache: eix sources every ebuild, and ebuilds written
-for older eclasses or Python versions fail. With `--no-tui` the raw output is shown as before.
+When a postsync hook already runs eix-update, the separate "Refresh eix index" step is skipped (it would
+repeat the same work). This happens with overlays that ship no metadata cache: eix sources every ebuild,
+and ebuilds written for older eclasses or Python versions fail. A failed sync also shows its last 20
+lines. With `--no-tui` the raw output is shown as before.
 
 ## Bug reports
 `port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,

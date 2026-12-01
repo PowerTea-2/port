@@ -273,9 +273,24 @@ pub fn summarize_update(lines: &[String]) -> Vec<String> {
             let n: usize = reasons.values().map(Vec::len).sum();
             out.push(format!("  {repo}: {n} ebuild(s)"));
             for (why, pkgs) in reasons {
-                let shown: Vec<&str> = pkgs.iter().take(4).map(String::as_str).collect();
-                let more = if pkgs.len() > 4 { format!(", +{} more", pkgs.len() - 4) } else { String::new() };
-                out.push(format!("    {why}: {}{more}", shown.join(", ")));
+                out.push(format!("    {why}"));
+                // every package, versions folded: cat/pkg (1.0, 9999)
+                let mut by_cp: Vec<(String, Vec<String>)> = Vec::new();
+                for cpv in pkgs {
+                    let (cat, pf) = cpv.split_once('/').unwrap_or(("", cpv));
+                    let (cp, ver) = match crate::workflow::autounmask::split_pv(pf) {
+                        Some((n, v)) => (format!("{cat}/{n}"), v.to_string()),
+                        None => (cpv.clone(), String::new()),
+                    };
+                    match by_cp.iter_mut().find(|(c, _)| *c == cp) {
+                        Some((_, vs)) => vs.push(ver),
+                        None => by_cp.push((cp, vec![ver])),
+                    }
+                }
+                for (cp, vs) in by_cp {
+                    let vs: Vec<String> = vs.into_iter().filter(|v| !v.is_empty()).collect();
+                    out.push(if vs.is_empty() { format!("      {cp}") } else { format!("      {cp} ({})", vs.join(", ")) });
+                }
             }
         }
         let repos: Vec<&String> = broken.keys().filter(|r| r.as_str() != "?" && r.as_str() != "gentoo").collect();
@@ -287,6 +302,21 @@ pub fn summarize_update(lines: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// True when a Portage postsync hook (as installed by eix) runs eix-update after each sync.
+pub fn sync_hook_runs_eix(portage_dir: &Path) -> bool {
+    ["postsync.d", "repo.postsync.d"].iter().any(|d| {
+        std::fs::read_dir(portage_dir.join(d)).into_iter().flatten().flatten().any(|e| {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let exec = std::fs::metadata(&p).map_or(false, |m| {
+                use std::os::unix::fs::PermissionsExt;
+                m.is_file() && m.permissions().mode() & 0o111 != 0
+            });
+            exec && (name.contains("eix") || std::fs::read_to_string(&p).map_or(false, |t| t.lines().any(|l| !l.trim_start().starts_with('#') && (l.contains("eix-update") || l.contains("eix-postsync")))))
+        })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -440,9 +470,11 @@ mod tests {
         assert_eq!(s[0], "eix index refreshed: Database contains 21997 packages in 189 categories");
         assert!(s[1].contains("could not read 4 ebuild(s)"), "{s:?}");
         assert!(s.contains(&"  wayland-desktop: 3 ebuild(s)".to_string()), "{s:?}");
-        assert!(s.contains(&"    cmake: EAPI 7 not supported: gui-desq/util-splash-9999, gui-desq/util-splash-0_pre20210227".to_string()), "{s:?}");
+        assert!(s.contains(&"    cmake: EAPI 7 not supported".to_string()), "{s:?}");
+        assert!(s.contains(&"      gui-desq/util-splash (9999, 0_pre20210227)".to_string()), "{s:?}");
+        assert!(s.contains(&"      gui-wm/newm (0.3a)".to_string()), "{s:?}");
         assert!(s.contains(&"    sudo eselect repository disable wayland-desktop".to_string()));
-        assert!(s.contains(&"    could not be read: x-y/z-1".to_string()), "{s:?}");
+        assert!(s.contains(&"      x-y/z (1)".to_string()), "{s:?}");
         assert!(summarize_update(&["Database contains 5 packages in 1 categories".to_string()]).len() == 1);
     }
 }

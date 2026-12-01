@@ -41,7 +41,7 @@ fn inherit_is_byte_identical_to_v01_arguments() {
         emerge::world_update(&UpdateConfig::default(), true, false, false, BinpkgMode::Inherit),
         v(&["--ask", "--verbose", "--update", "--deep", "--newuse", "--quiet-build=y", "@world"])
     );
-    let w = update::build(&Config::default(), &UpdateOptions::default(), &Tools { emaint: true });
+    let w = update::build(&Config::default(), &UpdateOptions::default(), &Tools { emaint: true, ..Default::default() });
     for s in &w.steps {
         assert!(!s.arguments.iter().any(|a| a.contains("pkg")), "{}", s.name);
     }
@@ -70,7 +70,7 @@ fn update_world_gets_policy_but_not_other_stages() {
     let w = update::build(
         &Config::default(),
         &UpdateOptions { binpkg: BinpkgMode::Remote, ..Default::default() },
-        &Tools { emaint: true },
+        &Tools { emaint: true, ..Default::default() },
     );
     let world = w.steps.iter().find(|s| s.name == update::WORLD).unwrap();
     assert!(world.arguments.contains(&"--getbinpkg".to_string()));

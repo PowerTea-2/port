@@ -41,7 +41,7 @@ fn root() -> Mock {
     Mock { root: true, ..Default::default() }
 }
 fn wf(opts: UpdateOptions) -> port_cli::workflow::Workflow {
-    update::build(&Config::default(), &opts, &Tools { emaint: true })
+    update::build(&Config::default(), &opts, &Tools { emaint: true, ..Default::default() })
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn eix_refresh_only_after_successful_sync() {
     m.outcomes.insert(update::SYNC.into(), StepOutcome::Failed(1));
     let mut cfg = Config::default();
     cfg.behavior.stop_on_failure = false;
-    let w = update::build(&cfg, &UpdateOptions::default(), &Tools { emaint: true });
+    let w = update::build(&cfg, &UpdateOptions::default(), &Tools { emaint: true, ..Default::default() });
     let r = execute(&w, &mut m).unwrap();
     assert!(matches!(r.status_of(update::EIX), Some(StepStatus::Skipped(SkipReason::DependencyUnmet, _))));
     assert!(m.ran.contains(&update::WORLD.to_string()));
@@ -157,14 +157,14 @@ fn config_toggles_stages() {
     let mut cfg = Config::default();
     cfg.update.sync = false;
     cfg.update.preserved_rebuild = false;
-    let w = update::build(&cfg, &UpdateOptions { no_clean: true, ..Default::default() }, &Tools { emaint: false });
+    let w = update::build(&cfg, &UpdateOptions { no_clean: true, ..Default::default() }, &Tools { emaint: false, ..Default::default() });
     let names: Vec<_> = w.steps.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, [update::WORLD]);
 }
 
 #[test]
 fn sync_command_falls_back_to_emerge_sync() {
-    let w = update::build(&Config::default(), &UpdateOptions::default(), &Tools { emaint: false });
+    let w = update::build(&Config::default(), &UpdateOptions::default(), &Tools { emaint: false, ..Default::default() });
     assert_eq!(w.steps[0].program, "emerge");
     assert_eq!(w.steps[0].arguments, ["--sync"]);
 }
@@ -218,4 +218,21 @@ fn missing_required_tool_fails_with_127() {
     m.missing.push("emerge".into());
     let r = execute(&wf(UpdateOptions { pretend: true, ..Default::default() }), &mut m).unwrap();
     assert_eq!(r.exit_code(), 127);
+}
+
+#[test]
+fn eix_step_is_dropped_when_a_sync_hook_already_runs_eix() {
+    use port_cli::workflow::RunMode;
+    let w = update::build(&Config::default(), &UpdateOptions::default(), &Tools { emaint: true, eix_by_sync_hook: true });
+    assert!(!w.steps.iter().any(|s| s.name == update::EIX));
+    assert_eq!(w.steps[0].mode, RunMode::Summarized);
+    let d = tempfile::tempdir().unwrap();
+    let hook = d.path().join("postsync.d/q-reinitialize");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n# eix-update is mentioned only in a comment\nexit 0\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(!port_cli::backend::eix::sync_hook_runs_eix(d.path()));
+    std::fs::write(d.path().join("postsync.d/eix"), "#!/bin/sh\n/usr/bin/eix-postsync\n").unwrap();
+    std::fs::set_permissions(d.path().join("postsync.d/eix"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(port_cli::backend::eix::sync_hook_runs_eix(d.path()));
 }

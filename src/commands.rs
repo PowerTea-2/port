@@ -205,7 +205,7 @@ impl RealRunner<'_> {
                     for l in &summary {
                         println!("  {l}");
                     }
-                    if r.code != 0 && summary.is_empty() {
+                    if r.code != 0 {
                         for l in r.lines.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
                             println!("  | {l}");
                         }
@@ -251,10 +251,24 @@ impl RealRunner<'_> {
 
 }
 
+fn update_tools(ctx: &Ctx) -> update::Tools {
+    update::Tools {
+        emaint: ctx.exec.which("emaint").is_some(),
+        eix_by_sync_hook: ctx.exec.which("eix-update").is_some() && crate::backend::eix::sync_hook_runs_eix(&ctx.cfg.paths.etc_dir.join("portage")),
+    }
+}
+
 /// Short, plain-language summary of a `RunMode::Summarized` step's output.
 fn summarize_step(program: &str, lines: &[String]) -> Vec<String> {
     match program {
         "eix-update" => crate::backend::eix::summarize_update(lines),
+        "emaint" | "emerge" => {
+            let mut v = crate::backend::emaint::summarize_sync(lines);
+            if lines.iter().any(|l| l.contains("Database contains")) {
+                v.extend(crate::backend::eix::summarize_update(lines));
+            }
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -614,7 +628,7 @@ fn resolve(ctx: &Ctx, queries: &[String], installed_only: bool, p: &mut dyn Prom
 
 pub fn cmd_update(ctx: &Ctx, a: &UpdateArgs) -> Result<i32> {
     let opts = update::UpdateOptions { pretend: a.pretend, no_clean: a.no_clean, with_bdeps: a.with_bdeps, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode) };
-    let tools = update::Tools { emaint: ctx.exec.which("emaint").is_some() };
+    let tools = update_tools(ctx);
     let smart = !a.pretend && ctx.cfg.behavior.autounmask;
     let build = || {
         let wf = update::build(&ctx.cfg, &opts, &tools);
@@ -910,7 +924,7 @@ pub fn cmd_clean_logs(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
 pub fn cmd_sync(ctx: &Ctx) -> Result<i32> {
     let mut cfg = ctx.cfg.clone();
     cfg.update.sync = true;
-    let tools = update::Tools { emaint: ctx.exec.which("emaint").is_some() };
+    let tools = update_tools(ctx);
     let mut wf = update::build(&cfg, &update::UpdateOptions::default(), &tools);
     wf.name = "Sync".into();
     wf.invocation = "sync".into();
