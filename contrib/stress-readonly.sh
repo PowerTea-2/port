@@ -44,7 +44,8 @@ for q in "${QUERIES[@]}"; do
 			out=$($q 2>&1 </dev/null)
 			rc=$?
 			n=$((n + 1))
-			if [ $rc -gt 1 ] || grep -qiE 'lock|locked|resource temporarily unavailable|permission denied' <<<"$out"; then
+			# Portage's own lock messages only (package names such as swaylock must not count)
+			if [ $rc -gt 1 ] || grep -qE 'waiting for lock|portage_lockfile|\.lock(file)?\b.*(held|locked)|Resource temporarily unavailable|Permission denied|PermissionDenied' <<<"$out"; then
 				fail=$((fail + 1))
 				{ echo "### $q (exit $rc)"; echo '```'; head -n 15 <<<"$out"; echo '```'; } >>"$TMP/fail.$i"
 			fi
@@ -65,7 +66,7 @@ secs=$(($(date +%s) - start))
 	echo "- Portage: $(emerge --version | head -n1)"
 	echo "- merge: emerge --oneshot --nodeps $PKG, exit $mrc, ${secs} s"
 	echo
-	echo "| Query | Runs during the merge | Failures / lock messages |"
+	echo "| Query | Runs during the merge | Failures or Portage lock messages |"
 	echo "| :--- | ---: | ---: |"
 	i=0
 	total=0

@@ -120,7 +120,7 @@ pub fn store(state_dir: &Path, key: &str, s: &Stored) {
 
 /// True for a step whose result may be reused: emerge with --pretend (read-only), nothing else.
 pub fn cacheable(program: &str, args: &[String]) -> bool {
-    program == "emerge" && args.iter().any(|a| a == "--pretend") && crate::scheduler::classify(program, args) == crate::scheduler::Class::ReadOnly
+    program == "emerge" && args.iter().any(|a| a == "--pretend") && crate::scheduler::classify(program, args) == crate::scheduler::Class::Snapshot
 }
 
 #[cfg(test)]

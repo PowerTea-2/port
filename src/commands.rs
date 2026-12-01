@@ -2024,6 +2024,9 @@ pub fn cmd_why(ctx: &Ctx, atom: &str) -> Result<i32> {
     let q = resolve_installed_query(&installed, atom)?;
     let found = rebuild::matching_instances(&installed, &q);
     if found.is_empty() {
+        if vdb::being_merged(&ctx.cfg.paths.vdb, &q.cat_pn) {
+            return Err(PortError::Precondition(format!("{} is being merged right now; ask again when emerge has finished", q.cat_pn)).into());
+        }
         return Err(PortError::Precondition(format!("{} is not installed", q.cat_pn)).into());
     }
     let in_world: Vec<String> = read_world(ctx)?

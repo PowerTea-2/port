@@ -125,9 +125,10 @@ stderr (process start, terminal ready, first frame, each check with its duration
   (`emerge-log-durations.json` in the state dir) and parse only what was appended since; a rotated log is
   read again. Milestones and `port tune` read only the bytes their own run appended.
 - **Batched queries.** Several `portageq envvar` values are read in one `-v` call.
-- **One scheduler for concurrency.** Every command port runs is classed as read-only (queries, `--pretend`),
-  repository-writing (sync, eix-update, `--regen`) or vdb-writing (merge, unmerge, depclean). Queries run in
-  parallel; repository writes run one at a time in order (eix-update after the sync, never alongside it);
+- **One scheduler for concurrency.** Every command port runs is classed as read-only (queries),
+  snapshot (`emerge --pretend`: read-only, but waits for any writer, as Portage would make it wait for its
+  vdb lock), repository-writing (sync, eix-update, `--regen`) or vdb-writing (merge, unmerge, depclean).
+  Queries run in parallel; repository writes run one at a time in order (eix-update after the sync, never alongside it);
   writers never overlap. Preflight, `port check`, `port search` and workflow steps all go through it.
   `[scheduler] read_during_merge = false` also keeps queries out of a running merge.
 - **No repeated `emerge --pretend`.** `port update --pretend` and `port install --pretend` store their
@@ -140,7 +141,7 @@ stderr (process start, terminal ready, first frame, each check with its duration
   `docs/perf.md` (each run is kept in `docs/perf-runs/`). Machine-only checks:
   `sudo contrib/stress-readonly.sh` (queries during a real merge: lock errors?),
   `sudo contrib/regen-test.sh` (does `emerge --regen` help repositories without a metadata cache?),
-  `contrib/bench-opt.sh` (opt-level 2 against 3).
+  `contrib/bench-opt.sh` (opt-level 2 against 3). Results and conclusions: `docs/perf.md`.
 
 ## Preflight (read-only startup checks)
 The dashboard and `port check` run a fixed whitelist on worker threads: eix index age, unread news

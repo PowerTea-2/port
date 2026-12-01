@@ -164,6 +164,19 @@ pub fn reverse_deps(vdb: &Path, cp: &str) -> Vec<(String, Vec<&'static str>)> {
     out
 }
 
+/// True while Portage is merging `cat/pn` (its `-MERGING-<pf>` directory exists): the vdb entry
+/// is in transition, so "not installed" would be a wrong answer.
+pub fn being_merged(vdb: &Path, cp: &str) -> bool {
+    let Some((cat, pn)) = cp.split_once('/') else { return false };
+    std::fs::read_dir(vdb.join(cat)).into_iter().flatten().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .strip_prefix("-MERGING-")
+            .and_then(|pf| split_pf(pf).map(|(n, _)| n == pn))
+            .unwrap_or(false)
+    })
+}
+
 /// Variables Portage may record about the build.
 pub const RECORDED_VARS: [&str; 5] = ["CFLAGS", "CXXFLAGS", "LDFLAGS", "FFLAGS", "FCFLAGS"];
 
@@ -240,5 +253,8 @@ mod tests {
         assert_eq!(deps[0].1, ["dev-libs/libsodium:=", "dev-libs/other", "x/y"]);
         assert_eq!(read_var(&vim, "USE").as_deref(), Some("acl crypt"));
         assert_eq!(read_var(&vim, "BUILD_TIME"), None);
+        std::fs::create_dir_all(d.path().join("dev-libs/-MERGING-libsodium-1.0.21")).unwrap();
+        assert!(being_merged(d.path(), "dev-libs/libsodium"));
+        assert!(!being_merged(d.path(), "app-editors/vim"));
     }
 }

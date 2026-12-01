@@ -1,6 +1,10 @@
 //! One place that decides what may run at the same time (Phase 1.4). Three classes:
-//! - `ReadOnly` (queries: eix, portageq, glsa-check, eselect news, emerge --pretend, vdb reads):
-//!   run in parallel with each other;
+//! - `ReadOnly` (queries: eix, portageq, qlist, glsa-check, eselect news, vdb reads): run in
+//!   parallel with each other and with writers;
+//! - `Snapshot` (`emerge --pretend` and other emerge queries): read-only, but they read the whole state
+//!   and Portage makes them wait for its own vdb lock during a merge (measured with
+//!   contrib/stress-readonly.sh). They wait for any running writer here instead, so they never
+//!   calculate against a half-synced repository or a half-merged vdb;
 //! - `RepoWrite` (sync, eix-update, `emerge --regen`): one at a time, in the order submitted, so
 //!   eix-update runs after the sync and never alongside it;
 //! - `VdbWrite` (merge, unmerge, depclean): exclusive among writers. Whether read-only queries may run
@@ -15,6 +19,7 @@ use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
     ReadOnly,
+    Snapshot,
     RepoWrite,
     VdbWrite,
 }
@@ -23,6 +28,7 @@ impl Class {
     pub fn name(self) -> &'static str {
         match self {
             Class::ReadOnly => "read-only",
+            Class::Snapshot => "read-only (consistent snapshot)",
             Class::RepoWrite => "repository-writing",
             Class::VdbWrite => "vdb-writing",
         }
@@ -50,6 +56,9 @@ pub fn acquire(class: Class) -> Guard {
     let strict = !READ_DURING_MERGE.load(std::sync::atomic::Ordering::SeqCst);
     match class {
         Class::ReadOnly => Guard::Read(strict.then(|| ALL.read().unwrap_or_else(|e| e.into_inner()))),
+        // Holds the writer slot so no writer starts meanwhile (snapshots are rare and short-lived
+        // compared with merges; two of them in one process simply run one after the other).
+        Class::Snapshot => Guard::Write(WRITER.lock().unwrap_or_else(|e| e.into_inner()), None, strict.then(|| ALL.read().unwrap_or_else(|e| e.into_inner()))),
         Class::RepoWrite => {
             let w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
             Guard::Write(w, None, strict.then(|| ALL.read().unwrap_or_else(|e| e.into_inner())))
@@ -69,8 +78,10 @@ pub fn classify(program: &str, args: &[String]) -> Class {
         "emaint" if args.iter().any(|a| a == "sync") => Class::RepoWrite,
         "eix-update" | "eix-sync" | "egencache" => Class::RepoWrite,
         "emerge" => {
-            if has("--pretend") || short('p') || has("--info") || has("--version") || has("--search") || has("--help") {
+            if has("--info") || has("--version") || has("--help") {
                 Class::ReadOnly
+            } else if has("--pretend") || short('p') || has("--search") {
+                Class::Snapshot
             } else if has("--sync") || has("--regen") || has("--metadata") {
                 Class::RepoWrite
             } else {
@@ -150,8 +161,9 @@ mod tests {
 
     #[test]
     fn classification() {
-        assert_eq!(classify("emerge", &v(&["--pretend", "--verbose", "@world"])), Class::ReadOnly);
-        assert_eq!(classify("emerge", &v(&["-pv", "@world"])), Class::ReadOnly);
+        assert_eq!(classify("emerge", &v(&["--pretend", "--verbose", "@world"])), Class::Snapshot);
+        assert_eq!(classify("emerge", &v(&["-pv", "@world"])), Class::Snapshot);
+        assert_eq!(classify("emerge", &v(&["--info"])), Class::ReadOnly);
         assert_eq!(classify("emerge", &v(&["--ask", "--verbose", "@world"])), Class::VdbWrite);
         assert_eq!(classify("emerge", &v(&["--ask", "--depclean"])), Class::VdbWrite);
         assert_eq!(classify("emerge", &v(&["--sync"])), Class::RepoWrite);
@@ -192,6 +204,24 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(450), "four 150 ms queries ran in parallel: {:?}", t0.elapsed());
         assert_eq!(max_w.load(Ordering::SeqCst), 1, "writers never overlap");
         assert_eq!(*order.lock().unwrap(), ["sync", "eix-update", "merge"]);
+    }
+
+    #[test]
+    fn snapshots_never_overlap_writers() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let mk = |name: &str, class| {
+            let (b, m) = (busy.clone(), max.clone());
+            Job::new(name, class, move || {
+                let n = b.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(n, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(25));
+                b.fetch_sub(1, Ordering::SeqCst);
+            })
+        };
+        run_all(vec![mk("sync", Class::RepoWrite), mk("pretend", Class::Snapshot), mk("merge", Class::VdbWrite), mk("pretend 2", Class::Snapshot)]);
+        assert_eq!(max.load(Ordering::SeqCst), 1);
     }
 
     #[test]
