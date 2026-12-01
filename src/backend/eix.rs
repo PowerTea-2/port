@@ -8,7 +8,41 @@ pub struct VersionInfo {
     pub repository: String,
     pub slot: String,
     pub keywords: String,
+    /// Hard-masked (package.mask, profile, ...): not installable without an unmask.
     pub masked: bool,
+    /// `<mask type="..."/>` children of the version (eix 0.36+ XML), e.g. `keyword`, `missing_keyword`.
+    pub masks: Vec<String>,
+}
+
+/// How available a version is for this system, from eix's mask elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Visibility {
+    /// No mask: installable as is.
+    Visible,
+    /// Masked only by a testing keyword (`~arch`).
+    Testing,
+    /// No keyword for this arch at all (`**`, typically live ebuilds).
+    NoKeyword,
+    /// package.mask / profile mask.
+    Masked,
+}
+
+impl VersionInfo {
+    pub fn visibility(&self) -> Visibility {
+        if self.masked {
+            return Visibility::Masked;
+        }
+        let mut v = Visibility::Visible;
+        for m in &self.masks {
+            let this = match m.as_str() {
+                "keyword" | "alien_unstable" | "minus_unstable" => Visibility::Testing,
+                "missing_keyword" | "alien_stable" | "minus_keyword" | "minus_asterisk" => Visibility::NoKeyword,
+                _ => Visibility::Masked,
+            };
+            v = v.max(this);
+        }
+        v
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -27,24 +61,26 @@ impl Candidate {
         format!("{}/{}", self.category, self.name)
     }
 
-    /// Newest non-masked version, else newest known.
+    /// Newest installable version, else newest testing one, else newest without hard mask, else newest.
     pub fn best_version(&self) -> Option<&VersionInfo> {
-        self.versions
+        [Visibility::Visible, Visibility::Testing, Visibility::NoKeyword]
             .iter()
-            .rev()
-            .find(|v| !v.masked)
+            .find_map(|want| self.versions.iter().rev().find(|v| v.visibility() == *want))
             .or_else(|| self.versions.last())
     }
 
+    /// What the best version needs: `available` (installable as is; real eix XML has no keywords
+    /// attribute, so whether that means stable or testing depends on your ACCEPT_KEYWORDS),
+    /// `stable`/`testing (~arch)` when keywords are known, or the mask that stands in the way.
     pub fn status(&self) -> String {
-        match self.best_version() {
-            None => "unknown".into(),
-            Some(v) if v.masked => "masked".into(),
-            Some(v) if v.keywords.split_whitespace().any(|k| k.starts_with('~')) => {
-                "testing (~arch)".into()
-            }
-            Some(v) if v.keywords.trim().is_empty() => "unknown".into(),
-            Some(_) => "stable".into(),
+        let Some(v) = self.best_version() else { return "unknown".into() };
+        match v.visibility() {
+            Visibility::Testing => "testing (~arch)".into(),
+            Visibility::NoKeyword => "no keywords (**)".into(),
+            Visibility::Masked => "masked".into(),
+            Visibility::Visible if v.keywords.split_whitespace().any(|k| k.starts_with('~')) => "testing (~arch)".into(),
+            Visibility::Visible if !v.keywords.trim().is_empty() => "stable".into(),
+            Visibility::Visible => "available".into(),
         }
     }
 
@@ -93,6 +129,7 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
     let mut cur: Option<Candidate> = None;
     let mut text_target: Option<&'static str> = None;
     let mut text = String::new();
+    let mut in_version = false;
     let mut rest = xml;
     while let Some(lt) = rest.find('<') {
         if text_target.is_some() {
@@ -108,6 +145,7 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
         if let Some(close) = tag.strip_prefix('/') {
             match close.trim() {
                 "category" => category.clear(),
+                "version" => in_version = false,
                 "package" => {
                     if let Some(c) = cur.take() {
                         out.push(c);
@@ -165,11 +203,19 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
                         repository: a
                             .remove("repository")
                             .or_else(|| a.remove("overlay"))
-                            .unwrap_or_default(),
+                            // eix omits the attribute for the main tree
+                            .unwrap_or_else(|| "gentoo".into()),
                         slot: a.remove("slot").unwrap_or_default(),
                         keywords: a.remove("keywords").unwrap_or_default(),
                         masked,
+                        masks: Vec::new(),
                     });
+                    in_version = !self_closing;
+                }
+            }
+            "mask" if in_version => {
+                if let Some(v) = cur.as_mut().and_then(|c| c.versions.last_mut()) {
+                    v.masks.push(parse_attrs(attrs_src).remove("type").unwrap_or_else(|| "unknown".into()));
                 }
             }
             _ => {}
@@ -304,5 +350,24 @@ mod tests {
     #[test]
     fn escapes_regex() {
         assert_eq!(regex_escape("gtk+"), "gtk\\+");
+    }
+
+    #[test]
+    fn mask_elements_of_eix_0_36_xml() {
+        let xml = r#"<eixdump version="16"><category name="app-editors"><package name="vim"><description>V</description>
+<version id="9.1" EAPI="8"></version>
+<version id="9.2" EAPI="8" repository="gentoo"><mask type="keyword"/></version>
+<version id="9999" EAPI="8"><mask type="missing_keyword"/></version>
+</package><package name="old"><version id="1" repository="guru"><mask type="profile"/></version></package>
+<package name="live"><version id="9999"><mask type="missing_keyword"/></version></package></category></eixdump>"#;
+        let c = parse_xml(xml);
+        assert_eq!(c.len(), 3);
+        let vis: Vec<Visibility> = c[0].versions.iter().map(|v| v.visibility()).collect();
+        assert_eq!(vis, [Visibility::Visible, Visibility::Testing, Visibility::NoKeyword]);
+        assert_eq!(c[0].versions[0].repository, "gentoo", "main tree has no repository attribute");
+        assert_eq!(c[0].best_version().unwrap().id, "9.1");
+        assert_eq!(c[0].status(), "available");
+        assert_eq!((c[1].status().as_str(), c[1].versions[0].repository.as_str()), ("masked", "guru"));
+        assert_eq!(c[2].status(), "no keywords (**)");
     }
 }

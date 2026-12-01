@@ -41,12 +41,15 @@ fn summarise(name: &str, body: &str) -> String {
     if name.ends_with(".xml") {
         let c = eix::parse_xml(body);
         out.push(format!("eix candidates: {}", c.len()));
-        out.extend(c.iter().take(20).map(|c| format!("  {}", c.atom())));
+        out.extend(c.iter().take(20).map(|c| {
+            let best = c.best_version().map(|v| format!("{}::{}", v.id, v.repository)).unwrap_or_default();
+            format!("  {}  {}  [{}]", c.atom(), best, c.status())
+        }));
     } else if name.starts_with("envvar") {
         let mut m: Vec<(String, String)> = portageq::parse_envvars(body, &[]).into_iter().collect();
         m.sort();
         out.push(format!("variables: {}", m.len()));
-        out.extend(m.iter().map(|(k, _)| format!("  {k}")));
+        out.extend(m.iter().map(|(k, v)| format!("  {k}={v}")));
     } else if name.starts_with("info") {
         out.push(format!("has Portage line: {}", ls.iter().any(|l| l.starts_with("Portage "))));
     } else if name.starts_with("buildfail") {

@@ -78,6 +78,11 @@ pub fn parse(output: &str) -> Result<Plan, ParseError> {
         }
     }
     if entries.is_empty() {
+        // `Total: 0 packages` is a complete, confirmed empty plan (nothing to do); anything else
+        // without entries cannot be trusted.
+        if total == Some(0) {
+            return Ok(Plan { warnings, entries, complete: true });
+        }
         return Err(err("no plan entries found", output));
     }
     let mergeable = entries.iter().filter(|e| e.tag.starts_with("ebuild") || e.tag.starts_with("binary")).count();
@@ -240,6 +245,9 @@ Calculating dependencies  ... done!
         let e = parse("[ebuild   R   media-libs/mesa-24.1.0").unwrap_err();
         assert!(e.raw.contains("mesa") && e.reason.contains("truncated"));
         assert!(parse("Nothing to merge.\n").is_err());
+        // Portage 3.0.83 on an up-to-date system (real output)
+        let p = parse("These are the packages that would be merged, in order:\n\nCalculating dependencies ... done!\n\nTotal: 0 packages, Size of downloads: 0 KiB\n").unwrap();
+        assert!(p.entries.is_empty() && p.complete);
         assert!(parse("[ebuild   R    ] \n").is_err());
         assert!(parse("[ebuild   R    ] noversion/pkg\n").is_err());
     }

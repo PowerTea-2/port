@@ -744,7 +744,18 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
                 println!("  Installed:   {}", if c.installed.is_empty() { "no".to_string() } else { c.installed.join(", ") });
                 println!("  Available:");
                 for v in &c.versions {
-                    println!("    {:<14} {:<10} {}", v.id, v.repository, v.keywords);
+                    let state = if !v.keywords.is_empty() {
+                        v.keywords.clone()
+                    } else {
+                        use crate::backend::eix::Visibility as V;
+                        match v.visibility() {
+                            V::Visible => "available".into(),
+                            V::Testing => "~arch (testing)".into(),
+                            V::NoKeyword => "** (no keywords)".into(),
+                            V::Masked => format!("masked ({})", v.masks.join(", ")),
+                        }
+                    };
+                    println!("    {:<14} {:<10} {state}", v.id, v.repository);
                 }
             } else {
                 println!("  (not found in the eix index; it may be installed from a removed repository)");
@@ -1543,6 +1554,9 @@ pub fn cmd_rebuild_opts(ctx: &Ctx, package: &str, overrides: Vec<rebuild::Overri
             return Err(PortError::Parse(format!("{e}; the raw output is shown above; nothing was changed")).into());
         }
     };
+    if plan.entries.is_empty() {
+        return Err(PortError::Precondition(format!("Portage plans nothing to merge for {}; nothing was changed", target.cat_pn)).into());
+    }
     let buckets = crate::workflow::preview::bucket(&plan, &target.cat_pn);
     let argv = rebuild::emerge_args(&target, ctx.cfg.output.quiet_build, &policy);
     println!("{}", rebuild::preview(package, &target, &eff, &policy, &argv));

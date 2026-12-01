@@ -1,8 +1,8 @@
 eix candidates: 7
-  app-crypt/firefox-decrypt
-  app-mobilephone/mobile-config-firefox
-  www-client/firefox
-  www-client/firefox-bin
-  www-client/firefox-l10n
-  www-plugins/firefoxpwa
-  x11-wm/firefox-i3-workspaces
+  app-crypt/firefox-decrypt  1.1.1::guru  [testing (~arch)]
+  app-mobilephone/mobile-config-firefox  2.1.0::guru  [testing (~arch)]
+  www-client/firefox  153.8.0::gentoo  [available]
+  www-client/firefox-bin  161.0::gentoo  [available]
+  www-client/firefox-l10n  153.8.0::gentoo  [available]
+  www-plugins/firefoxpwa  2.20.1::guru  [testing (~arch)]
+  x11-wm/firefox-i3-workspaces  0.10::guru  [testing (~arch)]

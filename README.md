@@ -281,16 +281,21 @@ cleanup is skipped; declined steps are reported as incomplete; distfiles are nev
 `cargo test` uses mock executables only; nothing touches a real package database.
 
 ## Verification status
-Run on the author's real Gentoo machine (install, update and the dashboard worked on the first run).
-The parsers have **not** yet been checked against a variety of real output: real fixtures are captured
-with `contrib/capture-fixtures.sh` into `tests/fixtures/real/` and checked by golden tests
-(`tests/real_fixtures.rs`); that directory is still empty. Until it is filled, these are mock-only:
-- `emerge --pretend` shapes: autounmask sections, blockers, slot conflicts, USE changes, REQUIRED_USE
-  (synthetic text in unit tests);
-- failed-build log tails used to classify failures (`tests/fixtures/buildfail/`, synthetic);
-- `eix --xml` attribute names (`tests/common/mod.rs`), the `eix -f -s` option spelling;
-- `portageq envvar -v` output, `emerge --info`;
-- the exact Portage progress/error lines parsed by the compact screen.
+Run on the author's real Gentoo machine (Portage 3.0.83, eix XML format 16): install, update and the
+dashboard work. Real output captured with `contrib/capture-fixtures.sh` lives in `tests/fixtures/real/`
+and is checked by golden tests (`tests/real_fixtures.rs`):
+- `emerge --pretend` of an up-to-date `@world` and of an up-to-date package (`Total: 0 packages`);
+- autounmask suggestions for a live ebuild (`=app-editors/neovim-9999 **`) together with its plan line;
+- `eix --xml` (version 16: masks are `<mask type="..."/>` elements, no keywords attribute, no
+  `repository` attribute for the main tree);
+- `portageq envvar -v` (values shell-quoted, e.g. `'"'"'` inside `EMERGE_DEFAULT_OPTS`), `emerge --info`.
+
+The real fixtures led to three fixes: eix mask elements were ignored (everything looked unmasked),
+shell-quoted envvar values were mangled, and an empty but complete plan was reported as unparseable.
+
+Still mock-only (synthetic text in unit tests until captured): a non-empty `--pretend` plan, blockers,
+slot conflicts, USE changes, REQUIRED_USE, package.mask unmasks, failed build logs
+(`tests/fixtures/buildfail/`), and the progress/error lines parsed by the compact screen.
 
 ## Masks and autounmask
 Install and update are reactive: `port` reads the output of the run that already failed, so a

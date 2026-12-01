@@ -1,21 +1,21 @@
 eix candidates: 74
-  app-arch/vimball
-  app-editors/gvim
-  app-editors/gvim-classic
-  app-editors/neovim
-  app-editors/neovim-qt
-  app-editors/pyvim
-  app-editors/vim
-  app-editors/vim-classic
-  app-editors/vim-classic-core
-  app-editors/vim-core
-  app-vim/Vim-Jinja2-Syntax
-  app-vim/ackvim
-  app-vim/ansible-vim
-  app-vim/apkbuild-vim
-  app-vim/editorconfig-vim
-  app-vim/gemini-vim
-  app-vim/kotlin-vim
-  app-vim/rust-vim
-  app-vim/salt-vim
-  app-vim/vim-addon-mw-utils
+  app-arch/vimball  0.5.1-r1::gentoo  [available]
+  app-editors/gvim  9.2.1275::gentoo  [available]
+  app-editors/gvim-classic  8.3.1::gentoo  [testing (~arch)]
+  app-editors/neovim  0.12.6::gentoo  [available]
+  app-editors/neovim-qt  0.2.19::guru  [testing (~arch)]
+  app-editors/pyvim  3.0.3::gentoo  [available]
+  app-editors/vim  9.2.1275::gentoo  [available]
+  app-editors/vim-classic  8.3.1-r1::gentoo  [testing (~arch)]
+  app-editors/vim-classic-core  8.3.1-r1::gentoo  [testing (~arch)]
+  app-editors/vim-core  9.2.1275::gentoo  [available]
+  app-vim/Vim-Jinja2-Syntax  0.0_pre20210604::gentoo  [testing (~arch)]
+  app-vim/ackvim  1.0.9-r2::gentoo  [available]
+  app-vim/ansible-vim  3.4::guru  [testing (~arch)]
+  app-vim/apkbuild-vim  20210911::guru  [testing (~arch)]
+  app-vim/editorconfig-vim  1.2.1::gentoo  [available]
+  app-vim/gemini-vim  20210923::guru  [testing (~arch)]
+  app-vim/kotlin-vim  20220627::guru  [testing (~arch)]
+  app-vim/rust-vim  1_pre20210215::gentoo  [testing (~arch)]
+  app-vim/salt-vim  20151119::gentoo  [available]
+  app-vim/vim-addon-mw-utils  20121105::gentoo  [available]

@@ -36,6 +36,16 @@ pub fn envvars(exec: &Executor, names: &[&str]) -> Result<std::collections::Hash
     Ok(parse_envvars(&r.stdout, names))
 }
 
+/// Undoes the shell quoting Portage applies to a value (`'a'"'"'b'` is `a'b`). A value that is
+/// not one well-formed shell word is kept with only its outer quotes removed.
+fn unquote(v: &str) -> String {
+    match shell_words::split(v) {
+        Ok(w) if w.len() == 1 => w.into_iter().next().unwrap_or_default(),
+        Ok(w) if w.is_empty() => String::new(),
+        _ => v.trim_matches(|c| c == '"' || c == '\'').to_string(),
+    }
+}
+
 /// Parses `portageq envvar -v` output (`NAME="value"` per line); empty `names` keeps every variable.
 pub fn parse_envvars(stdout: &str, names: &[&str]) -> std::collections::HashMap<String, String> {
     let mut m = std::collections::HashMap::new();
@@ -44,7 +54,7 @@ pub fn parse_envvars(stdout: &str, names: &[&str]) -> std::collections::HashMap<
             let k = k.trim();
             let ok = !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
             if ok && (names.is_empty() || names.contains(&k)) {
-                m.insert(k.to_string(), v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+                m.insert(k.to_string(), unquote(v.trim()));
             }
         }
     }
@@ -139,4 +149,19 @@ pub fn probe(exec: &Executor) -> Toolchain {
     let march_native = compiler != Compiler::Unknown && accepts("-march=native");
     let mcpu_native = compiler != Compiler::Unknown && !march_native && accepts("-mcpu=native");
     Toolchain { compiler, march_native, mcpu_native }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envvar_values_are_shell_unquoted() {
+        let out = "MAKEOPTS=-j12\nEMERGE_DEFAULT_OPTS='--with-bdeps=y --usepkg-exclude '\"'\"'media-libs/mesa llvm-core/llvm'\"'\"''\nFEATURES='sandbox userpriv'\nEMPTY=''\n";
+        let m = parse_envvars(out, &[]);
+        assert_eq!(m["MAKEOPTS"], "-j12");
+        assert_eq!(m["EMERGE_DEFAULT_OPTS"], "--with-bdeps=y --usepkg-exclude 'media-libs/mesa llvm-core/llvm'");
+        assert_eq!(m["FEATURES"], "sandbox userpriv");
+        assert_eq!(m["EMPTY"], "");
+    }
 }
