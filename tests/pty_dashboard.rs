@@ -166,7 +166,21 @@ fn running_a_queue_hands_the_terminal_to_emerge() {
     r.writer.write_all(b"1\r").unwrap();
     assert!(r.wait_for("Execution plan", 10), "{}", r.text());
     r.writer.write_all(b"\r").unwrap();
-    // the TUI is gone and emerge's output is on the real terminal
+    if unsafe { libc::geteuid() } != 0 {
+        // As a normal user the queue is re-run through sudo, and root is never asked to run a
+        // user-writable binary such as target/debug/port: port must refuse before anything runs.
+        // (Without sudo/doas installed the refusal names the missing tool instead.)
+        assert!(r.wait_for("Press Enter to return", 20), "{}", r.text());
+        let t = r.text();
+        assert!(t.contains("refusing to run") || t.contains("was not found in the system directories"), "expected an elevation refusal:\n{t}");
+        assert!(!t.contains("FAKE-EMERGE-RAN"), "emerge must not run unelevated");
+        assert!(t.contains(LEAVE_ALT), "TUI released the terminal for the message");
+        r.writer.write_all(b"q\r").unwrap();
+        assert_eq!(r.wait_exit(10), Some(0));
+        assert!(r.cooked(), "terminal usable afterwards");
+        return;
+    }
+    // As root: the TUI is gone and emerge's output is on the real terminal
     let ok = r.wait_for("FAKE-EMERGE-RAN", 20);
     // answer any confirmation the workflow asks for, then quit whatever is on screen
     r.writer.write_all(b"n\r").ok();
