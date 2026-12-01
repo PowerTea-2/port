@@ -29,4 +29,23 @@ Ranked slowest first. Budget: first dashboard frame under 50 ms with a warm cach
 | 17 | 20.4 | 0.5 | port belongs /usr/bin/vim (native vdb) | `./target/release/port belongs /usr/bin/vim` |
 | 18 | 0.8 | 0.1 | port --version | `./target/release/port --version` |
 
-First dashboard frame: (not measured: run  PORT_TIMING=1 ./target/release/port  and press Esc; see 'first frame drawn')
+First dashboard frame: **1 ms** (`PORT_TIMING=1`, reported by the author; budget 50 ms).
+
+## Findings from the first run (2026-12-01)
+
+| Question | Before | After | Result |
+| :--- | ---: | ---: | :--- |
+| Which package owns a file | `equery belongs`: 2034 ms | `port belongs` (vdb CONTENTS): 20 ms | ~100× faster; also faster than `qfile` (43 ms) |
+| What depends on a package | `equery depends`: 657 ms | `port why` (vdb *DEPEND): 38 ms | ~17× faster |
+| Several Portage settings | `portageq envvar` per variable: 175 ms each | one `-v` call for 7 variables: 174 ms | the cost is Python start-up, so batching saves ~175 ms per variable avoided |
+| First dashboard frame | — | 1 ms | inside the 50 ms budget |
+
+Problems the run exposed, fixed after it (not yet re-measured):
+- `port check` took 4.3 s: it ran `emerge --version` (Python, ~0.4 s), `eselect news` and `glsa-check` (3.3 s)
+  one after another. Now the Portage version comes from the vdb, and news and advisories use the
+  input-keyed cache in parallel; an unchanged system runs neither.
+- `port search` took 114 ms against 36 ms for one `eix`: it ran two eix processes (substring, fuzzy)
+  in sequence and scanned the vdb after them. They now run concurrently.
+
+Out of port's hands: `emerge --pretend @world` (13 s) is Portage's dependency calculation; Phase 1.6
+(not repeating it for an unchanged state) is the remaining lever.

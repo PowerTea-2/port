@@ -105,3 +105,28 @@ fn belongs_reads_contents_from_the_vdb() {
     assert_eq!(cmd_belongs(&ctx, "/usr/bin/nothing-here").unwrap(), 1);
     assert!(!d.path().join("bin/equery.ran").exists());
 }
+
+#[test]
+fn check_reads_portage_natively_and_reuses_cached_slow_checks() {
+    use port_cli::workflow::check;
+    let (d, mut ctx) = env();
+    let r = d.path();
+    std::fs::create_dir_all(r.join("vdb/sys-apps/portage-3.0.83")).unwrap();
+    std::fs::create_dir_all(r.join("repos/gentoo/metadata/glsa")).unwrap();
+    ctx.cfg.paths.repos_dir = r.join("repos");
+    ctx.cfg.paths.state_dir = Some(r.join("state"));
+    ctx.cfg.paths.etc_dir = r.join("etc");
+    let calls = r.join("calls");
+    write_script(&r.join("bin"), "emerge", &format!("echo emerge >> '{}'", calls.display()));
+    write_script(&r.join("bin"), "glsa-check", &format!("echo glsa >> '{}'", calls.display()));
+    write_script(&r.join("bin"), "eselect", &format!("echo eselect >> '{}'; echo 0", calls.display()));
+    let f = check::run(&ctx.cfg, &ctx.exec, 1000, false);
+    assert!(f.iter().any(|x| x.name == "Portage" && x.detail.starts_with("Portage 3.0.83")), "{f:?}");
+    let first = std::fs::read_to_string(&calls).unwrap();
+    assert!(!first.contains("emerge"), "no Python start-up for the version: {first}");
+    assert!(first.contains("glsa") && first.contains("eselect"));
+    std::fs::remove_file(&calls).unwrap();
+    let f2 = check::run(&ctx.cfg, &ctx.exec, 1000, false);
+    assert!(!calls.exists(), "unchanged inputs: nothing re-run");
+    assert!(f2.iter().any(|x| x.name == "Security advisories" && x.detail.contains("as of")), "{f2:?}");
+}

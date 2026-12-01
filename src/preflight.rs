@@ -303,6 +303,28 @@ pub fn cache_load(state: &std::path::Path, t: Task, key: &str) -> Option<(Fact, 
     Some((Fact { task: t, state: st, detail: format!("{detail} ({label})"), count, elapsed_ms: 0, provisional: !current }, current))
 }
 
+/// Blocking variant for CLI commands (`port check`): every task in parallel; cached tasks whose
+/// input key still matches answer from the cache without running anything.
+pub fn run_cached(tasks: &[Task], cfg: &Config, exec: &Executor, timeout: Duration, state_dir: &std::path::Path) -> Vec<Fact> {
+    let mut out: Vec<Option<Fact>> = vec![None; tasks.len()];
+    let mut to_run: Vec<(usize, Task, Option<String>)> = Vec::new();
+    for (i, t) in tasks.iter().copied().enumerate() {
+        let key = input_key(t, cfg);
+        match key.as_deref().and_then(|k| cache_load(state_dir, t, k)) {
+            Some((f, true)) => out[i] = Some(f),
+            _ => to_run.push((i, t, key)),
+        }
+    }
+    let ran = run_tasks(&to_run.iter().map(|(_, t, _)| *t).collect::<Vec<_>>(), cfg, exec, timeout);
+    for ((i, _, key), f) in to_run.into_iter().zip(ran) {
+        if let Some(k) = key {
+            cache_store(state_dir, &f, &k, crate::runner::logging::now_secs_pub());
+        }
+        out[i] = Some(f);
+    }
+    out.into_iter().flatten().collect()
+}
+
 /// Starts every whitelisted check on its own thread and returns a channel that yields each fact as
 /// soon as it is ready. Nothing blocks the caller. Cached checks answer from the cache: a current
 /// entry ends the check, a stale one is sent as provisional and followed by the refreshed fact.

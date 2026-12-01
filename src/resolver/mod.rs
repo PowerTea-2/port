@@ -18,6 +18,10 @@ pub enum SearchMode {
 
 pub trait PackageSource {
     fn search(&self, query: &str, mode: SearchMode) -> Result<Vec<Candidate>, PortError>;
+    /// Several searches; sources backed by a subprocess may run them concurrently.
+    fn search_all(&self, query: &str, modes: &[SearchMode]) -> Vec<Result<Vec<Candidate>, PortError>> {
+        modes.iter().map(|m| self.search(query, *m)).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +84,7 @@ impl PackageSource for VdbSource<'_> {
     }
 }
 
-fn merge(into: &mut Vec<Candidate>, more: Vec<Candidate>) {
+pub fn merge(into: &mut Vec<Candidate>, more: Vec<Candidate>) {
     for c in more {
         if !into.iter().any(|x| x.atom() == c.atom()) {
             into.push(c);
@@ -96,9 +100,11 @@ pub fn gather(
     opts: &ResolverOptions,
 ) -> Result<Vec<Ranked>, PortError> {
     let dist = if opts.fuzzy { opts.distance } else { 0 };
-    let mut cands = src.search(query, SearchMode::Substring)?;
-    if dist > 0 {
-        merge(&mut cands, src.search(query, SearchMode::Fuzzy(dist))?);
+    let modes: Vec<SearchMode> = if dist > 0 { vec![SearchMode::Substring, SearchMode::Fuzzy(dist)] } else { vec![SearchMode::Substring] };
+    let mut results = src.search_all(query, &modes).into_iter();
+    let mut cands = results.next().unwrap_or_else(|| Ok(Vec::new()))?;
+    for r in results {
+        merge(&mut cands, r?);
     }
     fill_installed(&mut cands, installed);
     Ok(rank(query, cands, dist as usize))

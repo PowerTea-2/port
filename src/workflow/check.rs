@@ -48,12 +48,33 @@ pub fn pending_config_updates(root: &Path, max_depth: usize) -> Vec<std::path::P
 
 pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding> {
     let mut v = Vec::new();
-    match exec.which("emerge") {
-        Some(_) => match exec.capture("emerge", &["--version".into()]) {
-            Ok(r) if r.outcome.success() => v.push(f(Level::Ok, "Portage", r.stdout.trim())),
-            _ => v.push(f(Level::Fail, "Portage", "emerge --version failed")),
-        },
-        None => v.push(f(Level::Fail, "Portage", "emerge not found in PATH")),
+    // Slow checks start first and run in parallel: `emaint --check all` (root only) on its own
+    // thread, news and advisories through the input-keyed cache (nothing runs when unchanged).
+    let emaint = (euid == 0 && exec.which("emaint").is_some()).then(|| {
+        let exec = exec.clone();
+        std::thread::spawn(move || exec.capture("emaint", &crate::backend::emaint::check_all()))
+    });
+    let state = cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let timeout = std::time::Duration::from_secs(cfg.preflight.timeout_secs);
+    let pre = {
+        let (cfg, exec, state) = (cfg.clone(), exec.clone(), state.clone());
+        std::thread::spawn(move || {
+            use crate::preflight::Task;
+            crate::preflight::run_cached(&[Task::News, Task::DiskSpace, Task::Glsa], &cfg, &exec, timeout, &state)
+        })
+    };
+    // Portage version and profile from the filesystem (no Python start-up).
+    match portage_version(&cfg.paths.vdb) {
+        Some(ver) => {
+            let profile = std::fs::read_link(cfg.paths.etc_dir.join("portage/make.profile"))
+                .ok()
+                .map(|p| p.display().to_string())
+                .and_then(|p| p.split_once("/profiles/").map(|(_, r)| r.to_string()).or(Some(p)))
+                .unwrap_or_else(|| "profile unknown".into());
+            v.push(f(Level::Ok, "Portage", format!("Portage {ver} ({profile})")));
+        }
+        None if exec.which("emerge").is_none() => v.push(f(Level::Fail, "Portage", "emerge not found in PATH")),
+        None => v.push(f(Level::Fail, "Portage", "sys-apps/portage is not recorded as installed")),
     }
     if exec.which("eix").is_some() {
         match index_state(&cfg.paths.eix_cache, &cfg.paths.repos_dir) {
@@ -63,20 +84,14 @@ pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding>
     } else {
         v.push(f(Level::Info, "eix", "not installed — fuzzy package resolution unavailable (app-portage/eix)"));
     }
-    if exec.which("eselect").is_some() {
-        match exec.capture("eselect", &["news".into(), "count".into(), "new".into()]) {
-            Ok(r) if r.outcome.success() => {
-                let n = r.stdout.trim();
-                if n == "0" || n.is_empty() {
-                    v.push(f(Level::Ok, "Gentoo news", "no unread items"));
-                } else {
-                    v.push(f(Level::Warn, "Gentoo news", format!("{n} unread — run: eselect news read")));
-                }
-            }
-            _ => v.push(f(Level::Info, "Gentoo news", "could not query eselect news")),
-        }
-    } else {
-        v.push(f(Level::Info, "Gentoo news", "eselect not installed"));
+    let facts = pre.join().unwrap_or_default();
+    let level_of = |s: &crate::preflight::State| match s {
+        crate::preflight::State::Clean => Level::Ok,
+        crate::preflight::State::Attention => Level::Warn,
+        crate::preflight::State::Unavailable => Level::Info,
+    };
+    for fct in facts.iter().filter(|x| x.task == crate::preflight::Task::News) {
+        v.push(f(level_of(&fct.state), fct.task.name(), fct.detail.clone()));
     }
     let cfgs = pending_config_updates(&cfg.paths.etc_dir, 6);
     if cfgs.is_empty() {
@@ -90,24 +105,16 @@ pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding>
         }
         _ => v.push(f(Level::Ok, "Preserved libraries", "none recorded")),
     }
-    if euid == 0 && exec.which("emaint").is_some() {
-        match exec.capture("emaint", &crate::backend::emaint::check_all()) {
-            Ok(r) if r.outcome.success() => v.push(f(Level::Ok, "Package database", "emaint --check all passed")),
-            Ok(r) => v.push(f(Level::Fail, "Package database", format!("emaint reported problems (exit {})", r.outcome.code()))),
-            Err(e) => v.push(f(Level::Fail, "Package database", e.to_string())),
-        }
-    } else if euid != 0 {
-        v.push(f(Level::Info, "Package database", "emaint check needs root: sudo port check"));
+    match emaint.map(|h| h.join()) {
+        Some(Ok(Ok(r))) if r.outcome.success() => v.push(f(Level::Ok, "Package database", "emaint --check all passed")),
+        Some(Ok(Ok(r))) => v.push(f(Level::Fail, "Package database", format!("emaint reported problems (exit {})", r.outcome.code()))),
+        Some(Ok(Err(e))) => v.push(f(Level::Fail, "Package database", e.to_string())),
+        Some(Err(_)) => v.push(f(Level::Fail, "Package database", "emaint check crashed")),
+        None if euid != 0 => v.push(f(Level::Info, "Package database", "emaint check needs root: sudo port check")),
+        None => {}
     }
-    // Additional preflight checks (disk space, advisories), bounded by the configured timeout.
-    let timeout = std::time::Duration::from_secs(cfg.preflight.timeout_secs);
-    for fct in crate::preflight::run_tasks(&[crate::preflight::Task::DiskSpace, crate::preflight::Task::Glsa], cfg, exec, timeout) {
-        let level = match fct.state {
-            crate::preflight::State::Clean => Level::Ok,
-            crate::preflight::State::Attention => Level::Warn,
-            crate::preflight::State::Unavailable => Level::Info,
-        };
-        v.push(f(level, fct.task.name(), fct.detail));
+    for fct in facts.iter().filter(|x| x.task != crate::preflight::Task::News) {
+        v.push(f(level_of(&fct.state), fct.task.name(), fct.detail.clone()));
     }
     // Read-only external diagnostics. Exit status only; their output is not parsed.
     let long = std::time::Duration::from_secs(60);
@@ -146,6 +153,17 @@ pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding>
         v.push(f(Level::Info, "Optional tools", format!("missing: {}", missing.join(", "))));
     }
     v
+}
+
+/// Installed Portage version from the vdb (`sys-apps/portage-3.0.83` → `3.0.83`), newest if several.
+pub fn portage_version(vdb: &std::path::Path) -> Option<String> {
+    let mut v: Vec<String> = std::fs::read_dir(vdb.join("sys-apps"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_prefix("portage-").filter(|r| r.starts_with(|c: char| c.is_ascii_digit())).map(String::from))
+        .collect();
+    v.sort();
+    v.pop()
 }
 
 pub fn render(findings: &[Finding]) -> String {

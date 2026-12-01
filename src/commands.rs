@@ -7,7 +7,7 @@ use crate::config::{BinpkgMode, Config};
 use crate::errors::PortError;
 use crate::resolver::eix::EixSource;
 use crate::resolver::selection::{Prompter, StdioPrompter};
-use crate::resolver::{gather, is_atom, resolve_all, PackageSource, ResolverOptions, SearchMode, VdbSource};
+use crate::resolver::{is_atom, resolve_all, PackageSource, ResolverOptions, SearchMode, VdbSource};
 use crate::runner::executor::Executor;
 use crate::runner::logging::{default_session_dir, SessionLog};
 use crate::runner::permissions::{effective_uid, require_root};
@@ -752,17 +752,29 @@ pub fn cmd_remove(ctx: &Ctx, a: &RemoveArgs, p: &mut dyn Prompter) -> Result<i32
 pub fn cmd_search(ctx: &Ctx, a: &SearchArgs) -> Result<i32> {
     eix_ready(ctx)?;
     stale_warning(ctx);
-    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    // The vdb scan (thousands of small reads) overlaps with the eix processes.
+    let vdb_path = ctx.cfg.paths.vdb.clone();
+    let scan = std::thread::spawn(move || vdb::scan(&vdb_path));
     let src = EixSource { exec: &ctx.exec };
     let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
     let ranked = if is_atom(&a.query) {
+        let installed = scan.join().unwrap_or_default();
         let mut c = src.search(&a.query, SearchMode::Atom)?;
         crate::resolver::fill_installed(&mut c, &installed);
         c.into_iter()
             .map(|candidate| crate::resolver::matching::Ranked { candidate, kind: crate::resolver::matching::MatchKind::Exact, score: 100 })
             .collect()
     } else {
-        gather(&src, &installed, &a.query, &opts)?
+        let dist = if opts.fuzzy { opts.distance } else { 0 };
+        let modes: Vec<SearchMode> = if dist > 0 { vec![SearchMode::Substring, SearchMode::Fuzzy(dist)] } else { vec![SearchMode::Substring] };
+        let mut results = src.search_all(&a.query, &modes).into_iter();
+        let mut cands = results.next().unwrap_or_else(|| Ok(Vec::new()))?;
+        for r in results {
+            crate::resolver::merge(&mut cands, r?);
+        }
+        let installed = scan.join().unwrap_or_default();
+        crate::resolver::fill_installed(&mut cands, &installed);
+        crate::resolver::matching::rank(&a.query, cands, dist as usize)
     };
     if ranked.is_empty() {
         println!("No packages match '{}'.", a.query);
