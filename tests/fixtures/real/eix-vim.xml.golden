@@ -1,0 +1,21 @@
+eix candidates: 74
+  app-arch/vimball
+  app-editors/gvim
+  app-editors/gvim-classic
+  app-editors/neovim
+  app-editors/neovim-qt
+  app-editors/pyvim
+  app-editors/vim
+  app-editors/vim-classic
+  app-editors/vim-classic-core
+  app-editors/vim-core
+  app-vim/Vim-Jinja2-Syntax
+  app-vim/ackvim
+  app-vim/ansible-vim
+  app-vim/apkbuild-vim
+  app-vim/editorconfig-vim
+  app-vim/gemini-vim
+  app-vim/kotlin-vim
+  app-vim/rust-vim
+  app-vim/salt-vim
+  app-vim/vim-addon-mw-utils

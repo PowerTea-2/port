@@ -1,0 +1,22 @@
+# portage: Portage 3.0.83 (python 3.14.10-final-0, default/linux/amd64/23.0/desktop/plasma, gcc-16, glibc-2.43-r4, 7.3.5-p1-gentoo-dist-bin x86_64)
+# captured: 2026-12-01T14:37Z
+# scenario: autounmask suggestions
+# command: emerge --pretend --verbose --autounmask=y --autounmask-write=n =app-editors/neovim-9999
+
+These are the packages that would be merged, in order:
+
+Calculating dependencies ... done!
+Dependency resolution took 2.91 s (backtrack: 0/20).
+
+[ebuild     U *] app-editors/neovim-9999::gentoo [0.12.6::gentoo] USE="nvimpager -test" LUA_SINGLE_TARGET="luajit -lua5-1" 0 KiB
+
+Total: 1 package (1 upgrade), Size of downloads: 0 KiB
+
+The following keyword changes are necessary to proceed:
+ (see "package.accept_keywords" in the portage(5) man page for more details)
+# required by =app-editors/neovim-9999 (argument)
+=app-editors/neovim-9999 **
+
+NOTE: The --autounmask-keep-masks option will prevent emerge
+      from creating package.unmask or ** keyword changes.
+# exit: 1
