@@ -168,39 +168,31 @@ pub fn run_all(cfg: &Config, exec: &Executor, timeout: Duration) -> Vec<Fact> {
 }
 
 pub fn run_tasks(tasks: &[Task], cfg: &Config, exec: &Executor, timeout: Duration) -> Vec<Fact> {
-    let (tx, rx) = channel();
-    for (i, t) in tasks.iter().copied().enumerate() {
-        if let Some(argv) = t.argv() {
-            debug_assert!(is_read_only(&argv), "{argv:?} is not read-only");
-            if !is_read_only(&argv) {
-                continue; // never run anything outside the read-only whitelist
-            }
-        }
-        let (tx, cfg, exec) = (tx.clone(), cfg.clone(), exec.clone());
-        std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(t, &cfg, &exec, timeout))).map(|mut f| {
-                f.elapsed_ms = t0.elapsed().as_millis() as u64;
-                f
-            });
-            let _ = tx.send((i, r.ok()));
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + timeout + Duration::from_millis(250);
-    let mut slots: Vec<Option<Fact>> = vec![None; tasks.len()];
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match rx.recv_timeout(left) {
-            Ok((i, Some(f))) => slots[i] = Some(f),
-            Ok((_, None)) => {}
-            Err(_) => break,
-        }
-    }
-    tasks
+    use crate::scheduler::{run_all, Class, Job};
+    let jobs: Vec<Job<'_, Fact>> = tasks
         .iter()
-        .zip(slots)
-        .map(|(t, f)| f.unwrap_or(Fact { task: *t, state: State::Unavailable, detail: "unavailable".into(), count: None, elapsed_ms: 0, provisional: false }))
-        .collect()
+        .copied()
+        .map(|t| {
+            Job::new(t.name(), Class::ReadOnly, move || {
+                let unavailable = |why: &str| Fact { task: t, state: State::Unavailable, detail: why.into(), count: None, elapsed_ms: 0, provisional: false };
+                if let Some(argv) = t.argv() {
+                    debug_assert!(is_read_only(&argv), "{argv:?} is not read-only");
+                    if !is_read_only(&argv) {
+                        return unavailable("not read-only"); // never run anything outside the whitelist
+                    }
+                }
+                let t0 = Instant::now();
+                // every external call is bounded by `timeout` (capture_timeout); a panic is contained
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(t, cfg, exec, timeout)))
+                    .map(|mut f| {
+                        f.elapsed_ms = t0.elapsed().as_millis() as u64;
+                        f
+                    })
+                    .unwrap_or_else(|_| unavailable("unavailable"))
+            })
+        })
+        .collect();
+    run_all(jobs)
 }
 
 /// One line for the dashboard header: only checked facts with something to say; unavailable
@@ -334,6 +326,7 @@ pub fn spawn_all(cfg: &Config, exec: &Executor, timeout: Duration, state_dir: st
     for t in WHITELIST {
         let (tx, cfg, exec, state) = (tx.clone(), cfg.clone(), exec.clone(), state_dir.clone());
         std::thread::spawn(move || {
+            let _slot = crate::scheduler::acquire(crate::scheduler::Class::ReadOnly);
             let key = input_key(t, &cfg);
             if let Some(k) = &key {
                 match cache_load(&state, t, k) {

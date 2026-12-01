@@ -275,3 +275,33 @@ fn slot_conflict_offers_a_deeper_backtrack() {
     assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["".to_string()]))).unwrap(), 1);
     assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn pretend_is_not_recalculated_for_an_unchanged_state() {
+    use port_cli::cli::UpdateArgs;
+    use port_cli::commands::cmd_update;
+    let d = tempfile::tempdir().unwrap();
+    let (bin, etc) = (d.path().join("bin"), d.path().join("etc"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(etc.join("portage")).unwrap();
+    let calls = d.path().join("calls");
+    write_script(&bin, "emerge", &format!("echo run >> '{}'\necho '[ebuild     U  ] a/b-2 [1]'\necho\necho 'Total: 1 package (1 upgrade), Size of downloads: 0 KiB'", calls.display()));
+    let mut ctx = mock_ctx(&bin, &etc);
+    let world = d.path().join("world");
+    std::fs::write(&world, "a/b\n").unwrap();
+    ctx.cfg.paths.world_file = world.clone();
+    ctx.cfg.paths.repos_dir = d.path().join("repos");
+    ctx.cfg.paths.pkgdir = d.path().join("binpkgs");
+    let a = UpdateArgs { pretend: true, ..Default::default() };
+    let runs = || std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
+    assert_eq!(cmd_update(&ctx, &a).unwrap(), 0);
+    assert_eq!(cmd_update(&ctx, &a).unwrap(), 0);
+    assert_eq!(runs(), 1, "second preview came from the cache");
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    std::fs::write(&world, "a/b\nc/d\n").unwrap();
+    assert_eq!(cmd_update(&ctx, &a).unwrap(), 0);
+    assert_eq!(runs(), 2, "a changed world file recalculates");
+    let with_bdeps = UpdateArgs { pretend: true, with_bdeps: true, ..Default::default() };
+    assert_eq!(cmd_update(&ctx, &with_bdeps).unwrap(), 0);
+    assert_eq!(runs(), 3, "different arguments recalculate");
+}

@@ -125,9 +125,22 @@ stderr (process start, terminal ready, first frame, each check with its duration
   (`emerge-log-durations.json` in the state dir) and parse only what was appended since; a rotated log is
   read again. Milestones and `port tune` read only the bytes their own run appended.
 - **Batched queries.** Several `portageq envvar` values are read in one `-v` call.
+- **One scheduler for concurrency.** Every command port runs is classed as read-only (queries, `--pretend`),
+  repository-writing (sync, eix-update, `--regen`) or vdb-writing (merge, unmerge, depclean). Queries run in
+  parallel; repository writes run one at a time in order (eix-update after the sync, never alongside it);
+  writers never overlap. Preflight, `port check`, `port search` and workflow steps all go through it.
+  `[scheduler] read_during_merge = false` also keeps queries out of a running merge.
+- **No repeated `emerge --pretend`.** `port update --pretend` and `port install --pretend` store their
+  result under a key of everything Portage's answer depends on (arguments, relevant environment variables,
+  world file, installed packages, every repository's sync state, all of `/etc/portage`, the binary package
+  index). Asked again with nothing changed, port prints the saved result instantly and says so; any change
+  recalculates. The newest 8 results are kept in `pretend-cache/` in the state dir.
 - **Measuring.** `PORT_TIMING=1` prints start-up marks and, for every external command, its wall time.
   `contrib/perf.sh` (hyperfine) times the external tools against port's native replacements and writes
-  `docs/perf.md`.
+  `docs/perf.md` (each run is kept in `docs/perf-runs/`). Machine-only checks:
+  `sudo contrib/stress-readonly.sh` (queries during a real merge: lock errors?),
+  `sudo contrib/regen-test.sh` (does `emerge --regen` help repositories without a metadata cache?),
+  `contrib/bench-opt.sh` (opt-level 2 against 3).
 
 ## Preflight (read-only startup checks)
 The dashboard and `port check` run a fixed whitelist on worker threads: eix index age, unread news

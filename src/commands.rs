@@ -27,6 +27,7 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(cfg: Config, no_tui: bool) -> Self {
+        crate::scheduler::set_read_during_merge(cfg.scheduler.read_during_merge);
         Self { cfg, exec: Executor::new(), euid: effective_uid(), no_tui }
     }
 }
@@ -84,6 +85,9 @@ impl StepRunner for RealRunner<'_> {
             l.note(&format!("step '{}': {} {}", step.name, step.program, step.arguments.join(" ")));
         }
         self.last_lines.clear();
+        // Waits while another writer (sync, merge) runs in this process; queries run alongside.
+        let class = crate::scheduler::classify(&step.program, &step.arguments);
+        let _slot = crate::scheduler::acquire(class);
         let backups = self.backup_world_if_depclean(step);
         let tuning = self.start_tuning(step);
         let outcome = self.run_step_inner(step);
@@ -104,6 +108,7 @@ impl StepRunner for RealRunner<'_> {
 
     fn capture(&mut self, program: &str, args: &[String]) -> Result<(i32, String), String> {
         // PTY so Portage prints exactly what it would on a terminal; read-only commands only.
+        let _slot = crate::scheduler::acquire(crate::scheduler::classify(program, args));
         let r = run_headless(&self.ctx.exec, program, args, &[], None).map_err(|e| e.to_string())?;
         if r.code != 0 && self.failed_lines.is_none() {
             self.failed_lines = Some(r.lines.clone());
@@ -308,6 +313,29 @@ pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
         }
         return Ok(WfResult { code: 0, lines: Vec::new(), log: None, report: workflow::WorkflowReport { workflow: wf.name.clone(), steps: Vec::new() } });
     }
+    // A single `emerge --pretend` step: reuse the stored result when nothing it depends on changed.
+    let pretend = match wf.steps.as_slice() {
+        [st] if st.precheck.is_none() && workflow::pretend_cache::cacheable(&st.program, &st.arguments) => {
+            let env = |v: &str| st.env.iter().find(|(k, _)| k == v).map(|(_, x)| x.clone()).or_else(|| std::env::var(v).ok());
+            Some((st.name.clone(), workflow::pretend_cache::key(&ctx.cfg, &st.arguments, &env)))
+        }
+        _ => None,
+    };
+    let state_dir = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    if let Some((name, key)) = &pretend {
+        if let Some(stored) = workflow::pretend_cache::load(&state_dir, key) {
+            for l in &stored.lines {
+                println!("{l}");
+            }
+            println!(
+                "\n(Nothing Portage depends on has changed since {}: this is the saved result of the same emerge --pretend, not recalculated.)",
+                crate::preflight::local_hm(stored.at)
+            );
+            let status = if stored.code == 0 { workflow::StepStatus::Succeeded } else { workflow::StepStatus::Failed(stored.code) };
+            let report = workflow::WorkflowReport { workflow: wf.name.clone(), steps: vec![workflow::StepReport { name: name.clone(), status }] };
+            return Ok(WfResult { code: stored.code, lines: stored.lines, log: None, report });
+        }
+    }
     let started = std::time::Instant::now();
     let log_offset = std::fs::metadata(&ctx.cfg.paths.emerge_log).map(|m| m.len()).unwrap_or(0);
     let mut runner = RealRunner::new(ctx, &wf.name);
@@ -329,6 +357,12 @@ pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
         println!("Session log: {p}");
     }
     let lines = runner.failed_lines.take().unwrap_or_else(|| std::mem::take(&mut runner.last_lines));
+    if let Some((_, key)) = &pretend {
+        let code = report.exit_code();
+        if code != crate::exitcode::CANCELLED && !lines.is_empty() {
+            workflow::pretend_cache::store(&state_dir, key, &workflow::pretend_cache::Stored { code, at: crate::runner::logging::now_secs_pub(), lines: lines.clone() });
+        }
+    }
     Ok(WfResult { code: report.exit_code(), lines, log, report })
 }
 
@@ -754,7 +788,10 @@ pub fn cmd_search(ctx: &Ctx, a: &SearchArgs) -> Result<i32> {
     stale_warning(ctx);
     // The vdb scan (thousands of small reads) overlaps with the eix processes.
     let vdb_path = ctx.cfg.paths.vdb.clone();
-    let scan = std::thread::spawn(move || vdb::scan(&vdb_path));
+    let scan = std::thread::spawn(move || {
+        let _slot = crate::scheduler::acquire(crate::scheduler::Class::ReadOnly);
+        vdb::scan(&vdb_path)
+    });
     let src = EixSource { exec: &ctx.exec };
     let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
     let ranked = if is_atom(&a.query) {

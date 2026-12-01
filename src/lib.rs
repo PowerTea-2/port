@@ -13,6 +13,7 @@ pub mod notify;
 pub mod preflight;
 pub mod resolver;
 pub mod runner;
+pub mod scheduler;
 pub mod timing;
 pub mod tune;
 pub mod ui;

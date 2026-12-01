@@ -48,21 +48,26 @@ pub fn pending_config_updates(root: &Path, max_depth: usize) -> Vec<std::path::P
 
 pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding> {
     let mut v = Vec::new();
-    // Slow checks start first and run in parallel: `emaint --check all` (root only) on its own
-    // thread, news and advisories through the input-keyed cache (nothing runs when unchanged).
-    let emaint = (euid == 0 && exec.which("emaint").is_some()).then(|| {
-        let exec = exec.clone();
-        std::thread::spawn(move || exec.capture("emaint", &crate::backend::emaint::check_all()))
-    });
+    // Slow checks run in parallel through the scheduler (all read-only): `emaint --check all`
+    // (root only), and news/advisories through the input-keyed cache (nothing runs when unchanged).
     let state = cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
     let timeout = std::time::Duration::from_secs(cfg.preflight.timeout_secs);
-    let pre = {
-        let (cfg, exec, state) = (cfg.clone(), exec.clone(), state.clone());
-        std::thread::spawn(move || {
+    enum Slow {
+        Emaint(Option<std::io::Result<crate::runner::executor::Captured>>),
+        Facts(Vec<crate::preflight::Fact>),
+    }
+    let do_emaint = euid == 0 && exec.which("emaint").is_some();
+    let mut slow = crate::scheduler::run_all(vec![
+        crate::scheduler::Job::new("emaint --check all", crate::scheduler::Class::ReadOnly, || {
+            Slow::Emaint(do_emaint.then(|| exec.capture("emaint", &crate::backend::emaint::check_all())))
+        }),
+        crate::scheduler::Job::new("preflight", crate::scheduler::Class::ReadOnly, || {
             use crate::preflight::Task;
-            crate::preflight::run_cached(&[Task::News, Task::DiskSpace, Task::Glsa], &cfg, &exec, timeout, &state)
-        })
-    };
+            Slow::Facts(crate::preflight::run_cached(&[Task::News, Task::DiskSpace, Task::Glsa], cfg, exec, timeout, &state))
+        }),
+    ])
+    .into_iter();
+    let (Some(Slow::Emaint(emaint)), Some(Slow::Facts(facts))) = (slow.next(), slow.next()) else { unreachable!("two jobs, in order") };
     // Portage version and profile from the filesystem (no Python start-up).
     match portage_version(&cfg.paths.vdb) {
         Some(ver) => {
@@ -84,7 +89,6 @@ pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding>
     } else {
         v.push(f(Level::Info, "eix", "not installed — fuzzy package resolution unavailable (app-portage/eix)"));
     }
-    let facts = pre.join().unwrap_or_default();
     let level_of = |s: &crate::preflight::State| match s {
         crate::preflight::State::Clean => Level::Ok,
         crate::preflight::State::Attention => Level::Warn,
@@ -105,11 +109,10 @@ pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding>
         }
         _ => v.push(f(Level::Ok, "Preserved libraries", "none recorded")),
     }
-    match emaint.map(|h| h.join()) {
-        Some(Ok(Ok(r))) if r.outcome.success() => v.push(f(Level::Ok, "Package database", "emaint --check all passed")),
-        Some(Ok(Ok(r))) => v.push(f(Level::Fail, "Package database", format!("emaint reported problems (exit {})", r.outcome.code()))),
-        Some(Ok(Err(e))) => v.push(f(Level::Fail, "Package database", e.to_string())),
-        Some(Err(_)) => v.push(f(Level::Fail, "Package database", "emaint check crashed")),
+    match emaint {
+        Some(Ok(r)) if r.outcome.success() => v.push(f(Level::Ok, "Package database", "emaint --check all passed")),
+        Some(Ok(r)) => v.push(f(Level::Fail, "Package database", format!("emaint reported problems (exit {})", r.outcome.code()))),
+        Some(Err(e)) => v.push(f(Level::Fail, "Package database", e.to_string())),
         None if euid != 0 => v.push(f(Level::Info, "Package database", "emaint check needs root: sudo port check")),
         None => {}
     }

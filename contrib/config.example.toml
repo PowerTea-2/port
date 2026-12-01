@@ -51,6 +51,9 @@ auto_apply = false            # apply routine changes (~arch, USE, licence) with
 noreplace = true              # already-installed packages are added to @world, not rebuilt (--reinstall overrides)
 explain_failures = true       # explain Portage errors in plain words and offer safe retries (e.g. --backtrack)
 
+[scheduler]                   # allowed under sudo
+read_during_merge = true      # queries (search, checks) may run while emerge merges; false: they wait
+
 [binpkg]                      # allowed under sudo
 mode = "inherit"              # inherit | local | remote | local-only | remote-only
 

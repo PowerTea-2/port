@@ -1,14 +1,17 @@
 #!/bin/bash
 # Phase 1 measurement (read-only). Times the external tools port calls and port's own read-only
-# commands, and writes a ranked table to docs/perf.md (or $1).
+# commands. Each run is kept in docs/perf-runs/<date>.md, and the "Latest run" section of
+# docs/perf.md is replaced with it (the rest of docs/perf.md, e.g. findings, is kept).
 #
-#   contrib/perf.sh [OUTFILE]
+#   contrib/perf.sh [RUNFILE]
 #
 # Needs: hyperfine (app-benchmarks/hyperfine). Uses ./target/release/port; build it first:
 #   cargo build --release
 # Nothing here changes the system: every command is a query (--pretend, --list, count, envvar).
 set -u
-OUT=${1:-docs/perf.md}
+OUT=${1:-docs/perf-runs/$(date -u +%Y-%m-%d-%H%M).md}
+SUMMARY=docs/perf.md
+mkdir -p "$(dirname "$OUT")"
 PORT=${PORT_BIN:-./target/release/port}
 RUNS=${RUNS:-5}
 command -v hyperfine >/dev/null || { echo "hyperfine not found: emerge app-benchmarks/hyperfine"; exit 1; }
@@ -57,8 +60,9 @@ for c in "${CASES[@]}"; do
 	printf '%s|%s|%s|%s\n' "$ms" "$sdms" "$name" "$cmd" >>"$TMP/rows"
 done
 
-# first-frame time of the dashboard, from PORT_TIMING (needs a terminal: run `script` around it)
-FRAME="(not measured: run  PORT_TIMING=1 $PORT  and press Esc; see 'first frame drawn')"
+# first-frame time of the dashboard, from PORT_TIMING: it needs a terminal, so pass it in
+FRAME=${FIRST_FRAME_MS:+$FIRST_FRAME_MS ms}
+FRAME=${FRAME:-"(not measured: run  PORT_TIMING=1 $PORT , press Esc, then rerun with FIRST_FRAME_MS=<n>)"}
 
 {
 	echo "# port performance measurements"
@@ -77,5 +81,13 @@ FRAME="(not measured: run  PORT_TIMING=1 $PORT  and press Esc; see 'first frame 
 	echo
 	echo "First dashboard frame: $FRAME"
 } >"$OUT"
+# Replace the "Latest run" section of the summary, keep everything else.
+if [ -f "$SUMMARY" ] && grep -q '^<!-- latest-run -->' "$SUMMARY"; then
+	awk -v run="$OUT" '
+		/^<!-- latest-run -->/ { print; while ((getline l < run) > 0) print l; skip=1; next }
+		/^<!-- \/latest-run -->/ { skip=0 }
+		!skip { print }' "$SUMMARY" >"$TMP/summary" && cp "$TMP/summary" "$SUMMARY"
+	echo "updated the Latest run section of $SUMMARY"
+fi
 echo
 echo "wrote $OUT"

@@ -11,6 +11,7 @@ pub mod history;
 pub mod install;
 pub mod journal;
 pub mod preview;
+pub mod pretend_cache;
 pub mod rebuild;
 pub mod remove;
 pub mod update;

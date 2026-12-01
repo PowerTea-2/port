@@ -33,10 +33,8 @@ pub fn build_args(query: &str, mode: SearchMode) -> Vec<String> {
 impl PackageSource for EixSource<'_> {
     /// One eix process per mode, all at once (each is ~35 ms of mostly start-up and index reading).
     fn search_all(&self, query: &str, modes: &[SearchMode]) -> Vec<Result<Vec<Candidate>, PortError>> {
-        std::thread::scope(|sc| {
-            let handles: Vec<_> = modes.iter().map(|m| sc.spawn(move || self.search(query, *m))).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(PortError::Eix("eix search thread failed".into())))).collect()
-        })
+        use crate::scheduler::{run_all, Class, Job};
+        run_all(modes.iter().map(|m| Job::new(format!("eix {m:?}"), Class::ReadOnly, move || self.search(query, *m))).collect())
     }
 
     fn search(&self, query: &str, mode: SearchMode) -> Result<Vec<Candidate>, PortError> {
