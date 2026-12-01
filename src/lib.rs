@@ -5,6 +5,7 @@ pub mod commands;
 pub mod config;
 pub mod elevate;
 pub mod emerge_guard;
+pub mod entry;
 pub mod errors;
 pub mod extras;
 pub mod exitcode;

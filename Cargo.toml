@@ -1,6 +1,6 @@
 [package]
 name = "port"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Native frontend and workflow orchestrator for Gentoo's Portage"
 license = "MIT"
@@ -15,19 +15,25 @@ path = "src/lib.rs"
 name = "port"
 path = "src/main.rs"
 
-# Unambiguous alias for systems where another `port` (MacPorts, a TCP tool) is on PATH.
+# The full-screen interface: dashboard, compact install screen, flag wizard. `ptui` (the old
+# alias) is installed as a deprecated symlink to it for one release.
 [[bin]]
-name = "ptui"
-path = "src/bin/ptui.rs"
+name = "portui"
+path = "src/bin/portui.rs"
+required-features = ["tui"]
 
 [features]
+default = ["tui"]
+# ratatui/crossterm and the `portui` binary. `cargo build --no-default-features` builds only the
+# plain `port` CLI, with no TUI dependency at all.
+tui = ["dep:ratatui", "dep:crossterm"]
 # Fake-tool shims (Executor::with_path). Never enable in a release build.
 test-shims = []
 
 [dependencies]
 clap = { version = "~4.4", features = ["derive"] }
-ratatui = { version = "0.26", default-features = false, features = ["crossterm"] }
-crossterm = "0.27"
+ratatui = { version = "0.26", default-features = false, features = ["crossterm"], optional = true }
+crossterm = { version = "0.27", optional = true }
 portable-pty = "0.8"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
@@ -44,7 +50,7 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 proptest = "~1.4"
-port = { path = ".", features = ["test-shims"] }
+port = { path = ".", default-features = false, features = ["test-shims"] }
 
 [profile.release]
 opt-level = 3

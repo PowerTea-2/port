@@ -160,9 +160,9 @@ CRATES="
 	zerocopy-derive-0.8.27
 "
 
-inherit cargo
+inherit cargo shell-completion
 
-DESCRIPTION="Friendly Portage frontend: rebuild with temporary flags, safe cleanup, history, tuning advice"
+DESCRIPTION="Friendly Portage frontend: plain CLI (port) and full-screen dashboard (portui)"
 HOMEPAGE="https://example.invalid/port"
 SRC_URI="
 	https://example.invalid/port/${P}.tar.gz
@@ -174,16 +174,45 @@ LICENSE="MIT"
 LICENSE+=" Apache-2.0 BSD MIT Unicode-DFS-2016"
 SLOT="0"
 KEYWORDS="~amd64"
+IUSE="+tui"
 
 RDEPEND="
 	sys-apps/portage
-	app-portage/gentoolkit
 "
-# optional: app-portage/eix (search), app-portage/elogv, sys-process/emlop
+# optional at run time: app-portage/eix (search, fuzzy names), app-portage/gentoolkit (glsa-check,
+# equery for packages that are not installed), app-portage/portage-utils, sys-process/emlop
+BDEPEND=">=virtual/rust-1.75"
 
-QA_FLAGS_IGNORED="usr/bin/port usr/bin/ptui"
+QA_FLAGS_IGNORED="usr/bin/port usr/bin/portui"
+
+src_configure() {
+	# -tui builds only the plain `port` CLI, without ratatui/crossterm.
+	local myfeatures=( $(usev tui) )
+	cargo_src_configure --no-default-features
+}
 
 src_install() {
 	cargo_src_install
-	dodoc README.md contrib/config.example.toml
+	dodoc README.md contrib/config.example.toml docs/perf.md
+
+	local bins=( port )
+	use tui && bins+=( portui )
+	local b
+	for b in "${bins[@]}"; do
+		"${ED}/usr/bin/${b}" man > "${T}/${b}.1" || die
+		doman "${T}/${b}.1"
+		"${ED}/usr/bin/${b}" completions bash > "${T}/${b}" || die
+		newbashcomp "${T}/${b}" "${b}"
+		"${ED}/usr/bin/${b}" completions zsh > "${T}/_${b}" || die
+		newzshcomp "${T}/_${b}" "_${b}"
+		"${ED}/usr/bin/${b}" completions fish > "${T}/${b}.fish" || die
+		newfishcomp "${T}/${b}.fish" "${b}.fish"
+	done
+	# deprecated alias, kept for one release
+	use tui && dosym portui /usr/bin/ptui
+}
+
+pkg_postinst() {
+	elog "port is the plain command line; it never opens a full-screen interface (safe in cron)."
+	use tui && elog "portui is the dashboard. 'ptui' still works for this release but is deprecated."
 }

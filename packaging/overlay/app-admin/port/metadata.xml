@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<use>
+		<flag name="tui">Build and install portui, the full-screen dashboard (ratatui); without it only the plain port command line is installed</flag>
+	</use>
+</pkgmetadata>

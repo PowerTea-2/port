@@ -1,19 +1,38 @@
+//! User-interface pieces. Plain-text ones (menu model, Larry, queue parsing) are always built; the
+//! full-screen ones (dashboard, compact install screen, flag wizard, themes) need feature `tui`.
+#[cfg(feature = "tui")]
 pub mod app;
+#[cfg(feature = "tui")]
 pub mod flags;
+#[cfg(feature = "tui")]
 pub mod installation;
 pub mod larry;
 pub mod menu;
+#[cfg(feature = "tui")]
 pub mod mouse;
 pub mod queue;
+#[cfg(feature = "tui")]
 pub mod theme;
 
+#[cfg(feature = "tui")]
+pub use full::*;
+
+use std::io::{self, IsTerminal};
+
+/// No full-screen interface is compiled in: nothing to restore on panic.
+#[cfg(not(feature = "tui"))]
+pub fn install_panic_hook() {}
+
+#[cfg(feature = "tui")]
+mod full {
+use super::mouse;
 use crossterm::{
     cursor::Show,
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::io::{self, IsTerminal, Stdout};
+use std::io::{self, Stdout};
 
 /// Terminal guard: alternate screen + raw mode, always restored on drop.
 pub struct Tui {
@@ -61,6 +80,7 @@ pub fn install_panic_hook() {
         let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
         prev(info);
     }));
+}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

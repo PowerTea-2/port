@@ -8,15 +8,30 @@ safe defaults.
 ## Build and install
 
 ```bash
-cargo build --release                                   # portable binary
+cargo build --release                                   # port + portui (portable)
+cargo build --release --no-default-features             # port only: no TUI libraries at all
 RUSTFLAGS="-C target-cpu=native" cargo build --release  # local, non-redistributable
 ./install.sh                                            # checks for an existing `port` first
 PREFIX=$HOME/.local ./install.sh                        # alternative location
 ```
 
-`install.sh` refuses to overwrite an unrelated `port` in PATH, shows its resolved path and
-owning package (`qfile`/`equery belongs`) and suggests an alternative prefix.
-An overlay ebuild is in `packaging/overlay/app-admin/port/` (fill `CRATES` with `pycargoebuild`).
+Two programs, one set of commands:
+- **`port`**: the plain command line. It never opens a full-screen interface: bare `port` prints a
+  short numbered menu on a terminal and the help otherwise, so it is safe in scripts and cron. Updates
+  and installs show Portage's own output.
+- **`portui`** (feature `tui`, on by default): the full-screen dashboard. Bare `portui` opens it; the
+  actions it runs use the compact install screen, and `portui rebuild` the flag wizard. Every `port`
+  subcommand works as `portui <subcommand>` too.
+
+`ptui` (the old alias) is installed as a symlink to `portui` for this release and prints a deprecation
+note. `install.sh` installs both binaries (or only `port` when built without `tui`), their man pages and
+bash/zsh/fish completions. It refuses to overwrite an unrelated `port` in PATH, shows its resolved path
+and owning package (`qfile`/`equery belongs`) and suggests an alternative prefix.
+The overlay ebuild is `packaging/overlay/app-admin/port/port-0.4.0.ebuild` with a `+tui` USE flag
+(fill `CRATES` with `pycargoebuild`; not tested against a Gentoo tree).
+
+Measured (clean release build, 4 cores): `port` only: 53.5 s, 64 crates, 2.97 MB; full: 60.5 s, 97 crates,
+`port` 3.23 MB + `portui` 3.28 MB.
 
 Release profile: `opt-level=3`, fat LTO, 1 codegen unit, stripped, `panic=abort`.
 Minimum Rust: 1.75.
@@ -24,7 +39,8 @@ Minimum Rust: 1.75.
 ## Usage
 
 ```bash
-port                          # interactive dashboard
+port                          # numbered menu (help when not on a terminal)
+portui                        # full-screen dashboard
 sudo port update              # sync -> eix-update -> @world -> depclean -> preserved-rebuild
 port update --pretend         # no root needed; --no-clean, --with-bdeps
 sudo port emerge nvim         # eix-resolved; ambiguity -> numbered selection
@@ -55,8 +71,8 @@ A failing Portage child keeps its own status; codes `port` itself returns:
 | 5 | Partial failure (reserved for queues; not yet returned) |
 | 6 | Parse error (`emerge --pretend` output unparseable; raw output shown) |
 
-(Earlier versions used 77 for root-required and 130 for cancel.) `ptui` is an alias binary for
-systems where another `port` is on `PATH`.
+(Earlier versions used 77 for root-required and 130 for cancel.) `portui` has a name no other tool
+uses, so it also helps where another `port` is on `PATH`.
 
 ### Package resolution
 Atoms (`cat/pkg`, `=cat/pkg-1.0`, `@set`) go to Portage untouched. Plain names go through
@@ -79,7 +95,7 @@ path are shown and the exit code is preserved. Without a TTY, with `--no-tui`, o
 cannot start, a transparent PTY relay is used. Raw session logs are kept in
 `~/.local/state/port/sessions/`.
 
-### Dashboard
+### Dashboard (`portui`)
 Numbered actions; `1,2,3` queues them in order, shows an editable plan (`x` remove,
 `K`/`J` reorder), then runs them with the same code as the CLI.
 
@@ -114,7 +130,7 @@ Advisory and news results are cached by what they depend on, not by age (`prefli
 `preflight-news.cache` in the state dir): advisories by the repositories' GLSA directories and the
 installed-package database, news by the news directories and your read/skip state. If nothing changed, no
 command runs. If something did, the old answer is shown at once, labelled "as of HH:MM, refreshing…", and
-replaced when the background check finishes. `PORT_TIMING=1 port` prints where start-up time goes to
+replaced when the background check finishes. `PORT_TIMING=1 portui` prints where start-up time goes to
 stderr (process start, terminal ready, first frame, each check with its duration). Switch checks off entirely with `[preflight] enabled = false`.
 
 ## Performance (Phase 1)
@@ -154,12 +170,12 @@ with a fake `eselect`: about 6 ms for all six tasks in parallel; with real tools
 `eselect`/`glsa-check` start-up (not benchmarked here).
 
 ## Elevation from the dashboard
-Start `port` as your normal user. Queue actions as usual; actions that change the system are marked `[sudo]` on
+Start `portui` (or bare `port` for the plain menu) as your normal user. Queue actions as usual; actions that change the system are marked `[sudo]` on
 the plan screen. Press Enter and `port` re-runs the queue through `sudo` on the same terminal: sudo asks for
 your password itself (`port` never sees, stores or forwards it), the actions run as root, and you are back
 in the dashboard afterwards. sudo's own timestamp means you are asked once every few minutes, not per action.
 Rules: the elevation tool is found only in `/usr/sbin:/usr/bin:/sbin:/bin`; root is asked to run only a
-binary that is root-owned and not writable by others (so run the installed `/usr/local/bin/port`, not a copy in
+binary that is root-owned and not writable by others (so run the installed `/usr/local/bin/portui` or `/usr/local/bin/port`, not a copy in
 your home directory); a root process never elevates. `[behavior] elevation = "sudo" | "doas" | "none"`.
 Read-only actions (search, inspect, history) never ask. Not covered by automated tests: the real sudo prompt
 (tests use a fake `sudo`).
@@ -186,8 +202,8 @@ for `/etc/portage/*` under `/run/port/edit.lock`; `._cfg*` files are redirected 
 `port security` (GLSA list, read-only), `port config check [FILE]` (offline validation), `port tip`,
 `port moo`, `port completions <shell>`, `port man`, and global `--dry-run` (previews, changes nothing,
 exit 0). In the dashboard `?` shows the keys; the mouse is optional (`[interface] mouse`), and Larry the
-Cow (`[interface] larry`) only states facts from checks that succeeded. `contrib/port-0.3.2.ebuild` is a
-template for a personal overlay or GURU (set `SRC_URI`; not tested against a Gentoo tree).
+Cow (`[interface] larry`) only states facts from checks that succeeded. The ebuild in
+`packaging/overlay/` is a template for a personal overlay or GURU (set `SRC_URI`).
 
 ## Safer emerge usage
 - `port raw-emerge ...` looks at the arguments first. Mutating commands without `--ask`/`--pretend` get

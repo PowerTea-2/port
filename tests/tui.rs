@@ -1,4 +1,5 @@
 //! Section 6e / 9: rendering via TestBackend, mouse hit-testing, keyboard-only traversal.
+#![cfg(feature = "tui")]
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use port_cli::config::BinpkgMode;
 use port_cli::ui::app::{draw, Dash, Step, Tick};

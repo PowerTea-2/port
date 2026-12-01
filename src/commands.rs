@@ -12,7 +12,10 @@ use crate::runner::executor::Executor;
 use crate::runner::logging::{default_session_dir, SessionLog};
 use crate::runner::permissions::{effective_uid, require_root};
 use crate::runner::pty::{run_headless, run_relay};
-use crate::ui::{self, installation, menu::MenuItem, theme::Theme, UiMode};
+use crate::ui::{self, menu::MenuItem, UiMode};
+#[cfg(feature = "tui")]
+use crate::ui::{installation, theme::Theme};
+use crate::entry::Frontend;
 use crate::workflow::config_journal::{self, Mode};
 use crate::workflow::{self, autounmask, cleanup, history, install, journal, rebuild, remove, update, verify, CommandStep, RunMode, StepOutcome, StepRunner, Workflow};
 use anyhow::Result;
@@ -36,6 +39,7 @@ pub struct RealRunner<'a> {
     ctx: &'a Ctx,
     prompter: StdioPrompter,
     log: Option<SessionLog>,
+    #[cfg(feature = "tui")]
     theme: Theme,
     mode: UiMode,
     pub last_lines: Vec<String>,
@@ -57,8 +61,10 @@ impl<'a> RealRunner<'a> {
             ctx,
             prompter: StdioPrompter,
             log,
+            #[cfg(feature = "tui")]
             theme: load_theme(ctx),
-            mode: ui::detect_ui_mode(ctx.no_tui, ctx.cfg.ui.compact_install),
+            // `port` is plain output only; the compact install screen belongs to `portui`.
+            mode: if crate::entry::frontend() == Frontend::Tui { ui::detect_ui_mode(ctx.no_tui, ctx.cfg.ui.compact_install) } else { UiMode::Plain },
             last_lines: Vec::new(),
             failed_lines: None,
             step_notes: Vec::new(),
@@ -236,6 +242,7 @@ impl RealRunner<'_> {
                 }
             };
         }
+        #[cfg(feature = "tui")]
         if compact {
             match installation::run_progress(&self.ctx.exec, step, &self.ctx.cfg, &self.theme, self.log.as_mut()) {
                 Ok(r) => {
@@ -1185,6 +1192,7 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
     }
 }
 
+#[cfg(feature = "tui")]
 fn run_dashboard(ctx: &Ctx) -> Result<i32> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!("port: the interactive interface needs a terminal. See `port --help` for direct commands.");
@@ -1226,6 +1234,44 @@ fn run_dashboard(ctx: &Ctx) -> Result<i32> {
     }
 }
 
+/// Bare `port`: a short numbered menu on a terminal, plain help otherwise (scripts, cron). Never a
+/// full-screen interface; that is `portui`.
+fn run_text_menu(ctx: &Ctx) -> Result<i32> {
+    use std::io::Write;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        crate::entry::command().print_help()?;
+        println!();
+        return Ok(0);
+    }
+    for l in larry_banner(ctx, &[]) {
+        println!("{l}");
+    }
+    println!("port — choose actions (e.g. 1 or 1,4; Enter or q quits). Full-screen dashboard: portui\n");
+    let items = &ui::menu::ITEMS;
+    for (i, (m, label)) in items.iter().enumerate() {
+        let tag = if ctx.euid != 0 && m.needs_root() { "  [root]" } else { "" };
+        println!("  {:>2}. {label}{tag}", i + 1);
+    }
+    print!("\n> ");
+    std::io::stdout().flush()?;
+    let mut p = StdioPrompter;
+    let Some(answer) = p.ask("")? else { return Ok(0) };
+    let a = answer.trim();
+    if a.is_empty() || a.eq_ignore_ascii_case("q") {
+        return Ok(0);
+    }
+    let picked = ui::menu::parse_queue_groups(a)?;
+    if picked.contains(&MenuItem::Exit) {
+        return Ok(0);
+    }
+    let bin = ctx.cfg.binpkg.mode;
+    if ctx.euid != 0 && picked.iter().any(|i| i.needs_root()) {
+        return Ok(elevate_queue(ctx, &picked, bin).unwrap_or(crate::exitcode::PRECONDITION));
+    }
+    run_items(ctx, &picked, &mut p, bin);
+    Ok(0)
+}
+
 /// Global `--dry-run`: resolve and preview, print the plan, change nothing, exit 0.
 pub static DRY_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1238,7 +1284,9 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
     crate::jsonout::JSON.store(cli.json, std::sync::atomic::Ordering::SeqCst);
     let mut p = StdioPrompter;
     match cli.command {
-        None => run_dashboard(ctx),
+        #[cfg(feature = "tui")]
+        None if crate::entry::frontend() == Frontend::Tui => run_dashboard(ctx),
+        None => run_text_menu(ctx),
         Some(Command::Update(a)) => cmd_update(ctx, &a),
         Some(Command::Emerge(a)) => cmd_install_opts(
             ctx,
@@ -1273,13 +1321,12 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         Some(Command::Moo) => crate::extras::cmd_moo(),
         Some(Command::Tip) => crate::extras::cmd_tip(),
         Some(Command::Completions { shell }) => {
-            let mut c = <crate::cli::Cli as clap::CommandFactory>::command();
-            clap_complete::generate(shell, &mut c, "port", &mut std::io::stdout());
+            let mut c = crate::entry::command();
+            clap_complete::generate(shell, &mut c, crate::entry::bin_name(), &mut std::io::stdout());
             Ok(0)
         }
         Some(Command::Man) => {
-            let c = <crate::cli::Cli as clap::CommandFactory>::command();
-            clap_mangen::Man::new(c).render(&mut std::io::stdout())?;
+            clap_mangen::Man::new(crate::entry::command()).render(&mut std::io::stdout())?;
             Ok(0)
         }
         Some(Command::Queue(a)) => {
@@ -1630,7 +1677,11 @@ pub fn cmd_rebuild_opts(ctx: &Ctx, package: &str, overrides: Vec<rebuild::Overri
             anyhow::bail!("no flags given and no terminal for the interactive chooser; pass e.g. --cflags \"-O3\" or --append-cflags \"-flto\"");
         }
         let tc = crate::backend::portageq::probe(&ctx.exec);
-        match ui::flags::run_wizard(&load_theme(ctx), &tc, &target.label())? {
+        #[cfg(feature = "tui")]
+        let picked = if crate::entry::frontend() == Frontend::Tui { ui::flags::run_wizard(&load_theme(ctx), &tc, &target.label())? } else { rebuild::text_wizard(p, &tc, &target.label())? };
+        #[cfg(not(feature = "tui"))]
+        let picked = rebuild::text_wizard(p, &tc, &target.label())?;
+        match picked {
             Some(c) => c.overrides(&tc),
             None => {
                 println!("Cancelled; nothing was changed.");
@@ -2150,6 +2201,7 @@ fn larry_banner_for(cfg: &Config, euid: u32, no_tui: bool, facts: &[crate::prefl
 
 /// `theme = "custom"` reads named color slots from `theme.toml` next to the config (never code);
 /// a missing or invalid file falls back to the default theme with a warning.
+#[cfg(feature = "tui")]
 pub fn load_theme(ctx: &Ctx) -> Theme {
     if ctx.cfg.ui.theme != "custom" {
         return Theme::by_name(&ctx.cfg.ui.theme);

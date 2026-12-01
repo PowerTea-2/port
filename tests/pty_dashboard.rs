@@ -1,5 +1,6 @@
-//! End-to-end: the real `port` binary in a pseudo-terminal. Verifies the terminal is restored on
-//! normal exit, on panic and on SIGTERM, and that mouse capture is enabled and disabled.
+//! End-to-end: the real `portui` binary (the dashboard) in a pseudo-terminal. Verifies the terminal
+//! is restored on normal exit, on panic and on SIGTERM, and that mouse capture is enabled and disabled.
+#![cfg(feature = "tui")]
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ fn start_inner(extra_env: &[(&str, &str)], bin: Option<&std::path::Path>) -> Run
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("bin")).unwrap();
     let pair = native_pty_system().openpty(PtySize { rows: 40, cols: 110, pixel_width: 0, pixel_height: 0 }).unwrap();
-    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_port"));
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_portui"));
     cmd.env("PORT_TEST_PATH", bin.map(|b| b.to_path_buf()).unwrap_or_else(|| dir.path().join("bin")));
     cmd.env("PORT_TEST_STATE_DIR", dir.path().join("state"));
     cmd.env("HOME", dir.path());

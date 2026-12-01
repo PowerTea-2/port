@@ -227,19 +227,7 @@ pub fn run_headless(
     Ok(PtyResult::from_assembler(code, &asm, declined))
 }
 
-struct RawGuard(bool);
-impl RawGuard {
-    fn new() -> Self {
-        RawGuard(crossterm::terminal::enable_raw_mode().is_ok())
-    }
-}
-impl Drop for RawGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            let _ = crossterm::terminal::disable_raw_mode();
-        }
-    }
-}
+use super::tty::RawGuard;
 
 fn stdin_ready(timeout_ms: i32) -> bool {
     let mut fds = libc::pollfd {
@@ -271,7 +259,7 @@ pub fn run_relay(
         }
         return Ok(r);
     }
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 40));
+    let (cols, rows) = super::tty::size().unwrap_or((120, 40));
     let mut s = PtySession::spawn(exec, program, args, env, rows, cols)?;
     let _raw = RawGuard::new();
     let mut asm = LineAssembler::new(2000);
@@ -308,7 +296,7 @@ pub fn run_relay(
             }
         }
         let winch = super::signals::take_winch();
-        if let Ok(now) = crossterm::terminal::size() {
+        if let Ok(now) = super::tty::size() {
             if winch || now != size {
                 size = now;
                 s.resize(now.1, now.0);

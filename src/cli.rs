@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "port", version = concat!(env!("CARGO_PKG_VERSION"), " \u{2014} Gentoo Portage TUI, not MacPorts"), about = "A friendly frontend for Gentoo's Portage", long_about = None)]
+#[command(name = "port", version = concat!(env!("CARGO_PKG_VERSION"), " \u{2014} Gentoo Portage frontend, not MacPorts"), about = "A friendly frontend for Gentoo's Portage", long_about = None)]
 pub struct Cli {
     /// Use this configuration file instead of ~/.config/port/config.toml
     #[arg(long, global = true, value_name = "FILE")]

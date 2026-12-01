@@ -499,6 +499,47 @@ pub fn lto_options(tc: &Toolchain) -> Vec<(Lto, String, String)> {
     v
 }
 
+/// Plain-text flag chooser (the `port` CLI; `portui` uses the full-screen wizard). Each step is a
+/// numbered list; Enter keeps the first entry ("keep current"). Returns None when cancelled.
+pub fn text_wizard(p: &mut dyn crate::resolver::selection::Prompter, tc: &Toolchain, target: &str) -> anyhow::Result<Option<Choices>> {
+    fn pick<T: Copy>(p: &mut dyn crate::resolver::selection::Prompter, title: &str, opts: &[(T, String, String)]) -> anyhow::Result<Option<T>> {
+        p.say(&format!("\n{title}:"));
+        for (i, (_, l, d)) in opts.iter().enumerate() {
+            p.say(&format!("  {}. {l}  — {d}", i + 1));
+        }
+        loop {
+            let Some(a) = p.ask("Choose [1] (q cancels): ")? else { return Ok(None) };
+            let a = a.trim();
+            if a.eq_ignore_ascii_case("q") {
+                return Ok(None);
+            }
+            if a.is_empty() {
+                return Ok(Some(opts[0].0));
+            }
+            match a.parse::<usize>() {
+                Ok(n) if (1..=opts.len()).contains(&n) => return Ok(Some(opts[n - 1].0)),
+                _ => p.say(&format!("Enter a number from 1 to {}.", opts.len())),
+            }
+        }
+    }
+    p.say(&format!("Rebuild {target} with {}. Choices are appended to the flags it uses now.", tc.name()));
+    let opt: Vec<(Opt, String, String)> = opt_options().into_iter().map(|(o, l, d)| (o, l.to_string(), d.to_string())).collect();
+    let Some(opt) = pick(p, "Optimization level", &opt)? else { return Ok(None) };
+    let Some(cpu) = pick(p, "CPU tuning", &cpu_options(tc))? else { return Ok(None) };
+    let Some(lto) = pick(p, "Link-time optimization", &lto_options(tc))? else { return Ok(None) };
+    p.say("\nExtra flags for CFLAGS/CXXFLAGS (optional), for example:");
+    for (f, why) in EXTRA_EXAMPLES {
+        p.say(&format!("  {f:<26} {why}"));
+    }
+    let Some(extra) = p.ask("Extra flags (Enter for none): ")? else { return Ok(None) };
+    let c = Choices { opt, cpu, lto, extra: extra.trim().to_string() };
+    for o in c.overrides(tc) {
+        p.say(&format!("  {}: append {}", o.var.name(), o.value));
+    }
+    let ok = p.ask("Rebuild with these flags? [y/N] ")?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+    Ok(ok.then_some(c))
+}
+
 impl Choices {
     /// All selections are appended to the user's effective flags (so -pipe etc. are kept; the last -O wins).
     pub fn overrides(&self, tc: &Toolchain) -> Vec<Override> {
