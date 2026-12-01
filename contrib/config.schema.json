@@ -162,6 +162,11 @@
           "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
           "type": "string"
         },
+        "mtimedb": {
+          "default": "/var/cache/edb/mtimedb",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
         "pkgdir": {
           "default": "/var/cache/binpkgs",
           "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",

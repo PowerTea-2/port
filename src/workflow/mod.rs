@@ -1,5 +1,6 @@
 //! Structured workflows: every operation is data, executed by one engine,
 //! so the CLI and the TUI share a single implementation.
+pub mod actions;
 pub mod autounmask;
 pub mod check;
 pub mod clean_report;

@@ -10,6 +10,7 @@ pub mod errors;
 pub mod extras;
 pub mod exitcode;
 pub mod jsonout;
+pub mod maint;
 pub mod notify;
 pub mod preflight;
 pub mod resolver;

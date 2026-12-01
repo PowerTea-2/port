@@ -77,6 +77,7 @@ pub fn classify(program: &str, args: &[String]) -> Class {
     match program {
         "emaint" if args.iter().any(|a| a == "sync") => Class::RepoWrite,
         "eix-update" | "eix-sync" | "egencache" => Class::RepoWrite,
+        "eselect" if args.first().map(String::as_str) == Some("repository") && args.iter().any(|a| matches!(a.as_str(), "enable" | "disable" | "remove" | "add")) => Class::RepoWrite,
         "emerge" => {
             if has("--info") || has("--version") || has("--help") {
                 Class::ReadOnly

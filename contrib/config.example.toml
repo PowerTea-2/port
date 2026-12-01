@@ -82,6 +82,7 @@ emerge_log = "/var/log/emerge.log"
 etc_dir = "/etc"
 preserved_libs_registry = "/var/lib/portage/preserved_libs_registry"
 world_file = "/var/lib/portage/world"
+mtimedb = "/var/cache/edb/mtimedb"   # Portage's resume list
 distdir = "/var/cache/distfiles"
 pkgdir = "/var/cache/binpkgs"
 log_dir = "/var/log/portage"

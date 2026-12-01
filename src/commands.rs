@@ -373,11 +373,11 @@ pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
     Ok(WfResult { code: report.exit_code(), lines, log, report })
 }
 
-fn yes(p: &mut dyn Prompter, q: &str) -> Result<bool> {
+pub(crate) fn yes(p: &mut dyn Prompter, q: &str) -> Result<bool> {
     Ok(p.ask(q)?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes")))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -398,7 +398,7 @@ pub enum Consent {
 }
 
 /// Journals entries just written and tells the user (with the undo command).
-fn record_added(ctx: &Ctx, written: &[(std::path::PathBuf, String)], mode: Mode, p: &mut dyn Prompter) -> Vec<u64> {
+pub(crate) fn record_added(ctx: &Ctx, written: &[(std::path::PathBuf, String)], mode: Mode, p: &mut dyn Prompter) -> Vec<u64> {
     let path = change_journal(ctx);
     let pd = portage_dir(ctx);
     let first = config_journal::next_id(&path);
@@ -671,7 +671,7 @@ fn eix_ready(ctx: &Ctx) -> Result<(), PortError> {
     require_tool(&ctx.exec, "eix", "Fuzzy package resolution requires it. Install it, or pass a category-qualified atom such as app-editors/neovim.")
 }
 
-fn resolve(ctx: &Ctx, queries: &[String], installed_only: bool, p: &mut dyn Prompter) -> Result<Vec<String>> {
+pub(crate) fn resolve(ctx: &Ctx, queries: &[String], installed_only: bool, p: &mut dyn Prompter) -> Result<Vec<String>> {
     let installed = vdb::scan(&ctx.cfg.paths.vdb);
     let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
     if queries.iter().all(|q| is_atom(q)) {
@@ -993,10 +993,13 @@ pub fn cmd_clean(ctx: &Ctx, a: &CleanArgs) -> Result<i32> {
     if a.logs {
         return cmd_clean_logs(ctx, &mut StdioPrompter);
     }
+    if a.deep && !a.distfiles && !a.binpkgs {
+        return Err(PortError::Selection("--deep goes with --distfiles or --binpkgs".into()).into());
+    }
     let wf = if a.distfiles {
-        cleanup::distfiles(&ctx.cfg)
+        cleanup::distfiles_opts(&ctx.cfg, a.deep)
     } else if a.binpkgs {
-        cleanup::binpkgs(&ctx.cfg)
+        cleanup::binpkgs_opts(&ctx.cfg, a.deep)
     } else if a.preserved {
         cleanup::preserved_rebuild(&ctx.cfg)
     } else {
@@ -1348,11 +1351,20 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         Some(Command::Why { atom }) => cmd_why(ctx, &atom),
         Some(Command::News) => cmd_news(ctx),
         Some(Command::Debug { action: crate::cli::DebugAction::Vdb { package } }) => cmd_debug_vdb(ctx, &package),
+        Some(Command::Resume { skipfirst, list }) => crate::maint::cmd_resume(ctx, skipfirst, list, &mut p),
+        Some(Command::Fetch { packages, world, build }) => crate::maint::cmd_fetch(ctx, &packages, world, build, &mut p),
+        Some(Command::Overlay { action }) => match action {
+            crate::cli::OverlayAction::List { available, query } => crate::maint::cmd_overlay_list(ctx, available, query.as_deref()),
+            crate::cli::OverlayAction::Enable { names } => crate::maint::cmd_overlay_enable(ctx, &names, &mut p),
+            crate::cli::OverlayAction::Disable { names, remove } => crate::maint::cmd_overlay_disable(ctx, &names, remove, &mut p),
+        },
+        Some(Command::Use { package, changes, force }) => crate::maint::cmd_use(ctx, &package, &changes, force, &mut p),
+        Some(Command::Cpuflags) => crate::maint::cmd_cpuflags(ctx),
     }
 }
 
 
-fn portage_dir(ctx: &Ctx) -> std::path::PathBuf {
+pub(crate) fn portage_dir(ctx: &Ctx) -> std::path::PathBuf {
     ctx.cfg.paths.etc_dir.join("portage")
 }
 
@@ -1610,6 +1622,11 @@ fn print_journal(ctx: &Ctx, limit: usize) {
     let recs = journal_load(ctx);
     if !recs.is_empty() {
         println!("\n{}", journal::render(&recs, limit));
+    }
+    let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let acts = workflow::actions::load(&workflow::actions::path_in(&state));
+    if !acts.is_empty() {
+        print!("\n{}", workflow::actions::render(&acts, limit));
     }
 }
 

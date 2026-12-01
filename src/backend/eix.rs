@@ -12,6 +12,8 @@ pub struct VersionInfo {
     pub masked: bool,
     /// `<mask type="..."/>` children of the version (eix 0.36+ XML), e.g. `keyword`, `missing_keyword`.
     pub masks: Vec<String>,
+    /// USE flags from `<iuse>` children; `+flag` when eix marks it default-on (`default="1"`).
+    pub iuse: Vec<String>,
 }
 
 /// How available a version is for this system, from eix's mask elements.
@@ -151,6 +153,18 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
                         out.push(c);
                     }
                 }
+                "iuse" => {
+                    if let (Some(v), Some(t)) = (cur.as_mut().and_then(|c| c.versions.last_mut()), text_target) {
+                        let prefix = match t {
+                            "iuse+" => "+",
+                            "iuse-" => "-",
+                            _ => "",
+                        };
+                        v.iuse.extend(unescape(text.trim()).split_whitespace().map(|f| format!("{prefix}{f}")));
+                    }
+                    text_target = None;
+                    text.clear();
+                }
                 "description" | "homepage" => {
                     if let (Some(c), Some(t)) = (cur.as_mut(), text_target) {
                         let v = unescape(text.trim());
@@ -188,6 +202,14 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
                     out.extend(cur.take());
                 }
             }
+            "iuse" if !self_closing && in_version => {
+                text_target = Some(match parse_attrs(attrs_src).get("default").map(String::as_str) {
+                    Some("1") => "iuse+",
+                    Some("-1") => "iuse-",
+                    _ => "iuse",
+                });
+                text.clear();
+            }
             "description" | "homepage" if !self_closing => {
                 text_target = Some(if name == "description" { "description" } else { "homepage" });
                 text.clear();
@@ -209,6 +231,7 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
                         keywords: a.remove("keywords").unwrap_or_default(),
                         masked,
                         masks: Vec::new(),
+                        iuse: Vec::new(),
                     });
                     in_version = !self_closing;
                 }
@@ -447,7 +470,7 @@ mod tests {
     fn mask_elements_of_eix_0_36_xml() {
         let xml = r#"<eixdump version="16"><category name="app-editors"><package name="vim"><description>V</description>
 <version id="9.1" EAPI="8"></version>
-<version id="9.2" EAPI="8" repository="gentoo"><mask type="keyword"/></version>
+<version id="9.2" EAPI="8" repository="gentoo"><mask type="keyword"/><iuse>acl python</iuse><iuse default="1">pango</iuse></version>
 <version id="9999" EAPI="8"><mask type="missing_keyword"/></version>
 </package><package name="old"><version id="1" repository="guru"><mask type="profile"/></version></package>
 <package name="live"><version id="9999"><mask type="missing_keyword"/></version></package></category></eixdump>"#;
@@ -460,6 +483,8 @@ mod tests {
         assert_eq!(c[0].status(), "available");
         assert_eq!((c[1].status().as_str(), c[1].versions[0].repository.as_str()), ("masked", "guru"));
         assert_eq!(c[2].status(), "no keywords (**)");
+        assert_eq!(c[0].versions[1].iuse, ["acl", "python", "+pango"]);
+        assert!(c[0].versions[0].iuse.is_empty());
     }
 
     #[test]

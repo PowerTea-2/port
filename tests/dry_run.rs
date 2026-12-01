@@ -59,3 +59,16 @@ fn workflow_dry_run_runs_nothing_and_exits_zero() {
     assert_eq!(code, 0);
     assert!(!d.path().join("args").exists(), "dry run must not execute anything");
 }
+
+#[test]
+fn fetch_dry_run_runs_nothing_and_needs_no_root() {
+    let (d, mut ctx) = env();
+    ctx.euid = 1000;
+    ctx.cfg.paths.vdb = d.path().join("vdb");
+    let cli = <port_cli::cli::Cli as clap::Parser>::try_parse_from(["port", "--dry-run", "fetch", "--world"]).unwrap();
+    let code = dry(|| port_cli::commands::dispatch(cli, &mut ctx)).unwrap();
+    assert_eq!(code, 0);
+    assert!(!d.path().join("args").exists());
+    let acts = port_cli::workflow::actions::load(&port_cli::workflow::actions::path_in(&d.path().join("state")));
+    assert!(acts[0].dry_run);
+}

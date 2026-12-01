@@ -270,8 +270,8 @@ resolver, resident daemon, binhost server, config merger or package database.
 ## Root requirements
 | Command | Needs root |
 | :--- | :--- |
-| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild` | yes: `sudo port rebuild nvim` |
-| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report` | no |
+| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes | yes: `sudo port rebuild nvim` |
+| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags` | no |
 
 Commands that need root fail before spawning `emerge`, with the exact `sudo port ...` line to run.
 
@@ -429,6 +429,26 @@ When a postsync hook already runs eix-update, the separate "Refresh eix index" s
 repeat the same work). This happens with overlays that ship no metadata cache: eix sources every ebuild,
 and ebuilds written for older eclasses or Python versions fail. A failed sync also shows its last 20
 lines. With `--no-tui` the raw output is shown as before.
+
+## Maintenance commands
+Every one of these previews with `--dry-run`, and records what it did in the action journal
+(`actions.jsonl` in the state dir), which `port history` shows after Portage's own history.
+
+| Command | What it does |
+| :--- | :--- |
+| `port resume [--list] [--skipfirst]` | Shows what an interrupted emerge left (Portage's resume list in `mtimedb`) and the package it stopped at (from `emerge.log`), then offers, with the exact command: 1 try again (`emerge --resume`), 2 skip that package (`--resume --skipfirst`). `--list` needs no root; `--json` |
+| `port fetch <pkgs> \| --world [--build]` | Downloads everything first (`emerge --fetchonly`). With `--build` it then builds with downloads disabled (`FETCHCOMMAND=/bin/false`), so a long build never stalls on the network halfway |
+| `port overlay list [--available [word]]` | Configured repositories (read from repos.conf) with how many installed packages came from each; `--available` lists what `eselect repository` can enable. `--json` |
+| `port overlay enable <name>...` | `eselect repository enable`, then syncs just that repository (`emaint sync -r`) and refreshes eix, with the quiet summaries |
+| `port overlay disable [--remove] <name>...` | Lists installed packages from it and asks first; `--remove` also deletes its files |
+| `port use <pkg>` | The package's USE flags: on/off in the installed build (or the ebuild default), what your package.use sets, and the description (metadata.xml, use.desc). `--json` |
+| `port use <pkg> +flag -flag` | Writes the change to a marked, journaled `package.use` block (undo: `port autounmask revert`), warns when another package.use line sets the opposite, refuses unknown flags (unless `--force`), then offers to rebuild the package |
+| `port cpuflags` | Runs `cpuid2cpuflags`, compares with your current `CPU_FLAGS_*` and prints the line to add. Never edits a file. `--json` |
+| `port clean --distfiles \| --binpkgs [--deep]` | `eclean-dist` / `eclean-pkg`: preview, confirmation, then the clean; `--deep` keeps only files of installed versions |
+| `port doctor --report` | Paste-ready bug report (see below) |
+
+Resolution retries (`--backtrack`, `--complete-graph`, `--verbose-conflicts`, `--exclude`) are offered after a
+failed install or update; see "When Portage fails".
 
 ## Bug reports
 `port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,

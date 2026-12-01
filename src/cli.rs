@@ -101,6 +101,43 @@ pub enum Command {
     Why { atom: String },
     /// List unread Gentoo news items (read-only; read them with `eselect news read`)
     News,
+    /// Continue an interrupted emerge (emerge --resume), or skip the package it stopped at (--skipfirst)
+    Resume {
+        /// Skip the package the last run stopped at
+        #[arg(long)]
+        skipfirst: bool,
+        /// Only show what is left (no root needed)
+        #[arg(long, conflicts_with = "skipfirst")]
+        list: bool,
+    },
+    /// Download sources first (emerge --fetchonly); with --build, then build with downloads disabled
+    Fetch {
+        /// Packages (names or atoms)
+        packages: Vec<String>,
+        /// Everything an @world update would build
+        #[arg(long, conflicts_with = "packages")]
+        world: bool,
+        /// After fetching, build offline (fails instead of downloading anything)
+        #[arg(long)]
+        build: bool,
+    },
+    /// List, enable or disable overlays (eselect repository), then sync the enabled one
+    Overlay {
+        #[command(subcommand)]
+        action: OverlayAction,
+    },
+    /// Show a package's USE flags, or set them: `port use vim +python -X` (marked, revertible package.use block)
+    Use {
+        package: String,
+        /// Changes: +flag / flag to enable, -flag to disable
+        #[arg(allow_hyphen_values = true)]
+        changes: Vec<String>,
+        /// Accept flags the package does not list
+        #[arg(long)]
+        force: bool,
+    },
+    /// Suggested CPU_FLAGS_* for this CPU (cpuid2cpuflags); never edits a file
+    Cpuflags,
     /// Read-only diagnostics
     Debug {
         #[command(subcommand)]
@@ -304,6 +341,30 @@ pub enum AutounmaskAction {
     Tidy,
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum OverlayAction {
+    /// Configured repositories with their installed-package counts (no root needed)
+    List {
+        /// List the overlays eselect repository can enable instead
+        #[arg(long)]
+        available: bool,
+        /// Filter for --available
+        query: Option<String>,
+    },
+    /// Enable overlays, sync them and refresh eix
+    Enable {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Disable overlays (files are kept); --remove also deletes them
+    Disable {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        remove: bool,
+    },
+}
+
 #[derive(Args, Debug, Default)]
 pub struct UpdateArgs {
     /// Only show what would be updated (no root needed)
@@ -397,6 +458,9 @@ pub struct CleanArgs {
     /// Read-only report of every cleanup category with counts and allocated sizes
     #[arg(long)]
     pub report: bool,
+    /// With --distfiles / --binpkgs: keep only files of installed versions (eclean --deep)
+    #[arg(long)]
+    pub deep: bool,
 }
 
 #[cfg(test)]
