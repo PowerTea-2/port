@@ -110,9 +110,24 @@ integration). Measured sampler cost: about 22 µs per sample in a debug build (o
 ## Start-up speed
 The dashboard draws immediately and runs its checks in the background; the status line fills in as results
 arrive (a few hundred ms for most, seconds for `glsa-check` and `eselect news`, which start Python).
-Advisory results are cached for 6 hours (`preflight-glsa.cache` in the state dir), so after the first run the
-slow one is skipped. `PORT_TIMING=1 port` prints where start-up time goes to stderr (process start, terminal
-ready, first frame, each check with its duration). Switch checks off entirely with `[preflight] enabled = false`.
+Advisory and news results are cached by what they depend on, not by age (`preflight-glsa.cache`,
+`preflight-news.cache` in the state dir): advisories by the repositories' GLSA directories and the
+installed-package database, news by the news directories and your read/skip state. If nothing changed, no
+command runs. If something did, the old answer is shown at once, labelled "as of HH:MM, refreshing…", and
+replaced when the background check finishes. `PORT_TIMING=1 port` prints where start-up time goes to
+stderr (process start, terminal ready, first frame, each check with its duration). Switch checks off entirely with `[preflight] enabled = false`.
+
+## Performance (Phase 1)
+- **Native reads, no subprocess.** `port belongs` reads the vdb's `CONTENTS` files; `port why` and
+  `port info --rdeps/--deps/--uses/--files` read the recorded `*DEPEND`, `USE`/`IUSE` and `CONTENTS` of
+  installed packages. `equery` is used only for packages that are not installed.
+- **emerge.log is read incrementally.** Build-time estimates keep a small index
+  (`emerge-log-durations.json` in the state dir) and parse only what was appended since; a rotated log is
+  read again. Milestones and `port tune` read only the bytes their own run appended.
+- **Batched queries.** Several `portageq envvar` values are read in one `-v` call.
+- **Measuring.** `PORT_TIMING=1` prints start-up marks and, for every external command, its wall time.
+  `contrib/perf.sh` (hyperfine) times the external tools against port's native replacements and writes
+  `docs/perf.md`.
 
 ## Preflight (read-only startup checks)
 The dashboard and `port check` run a fixed whitelist on worker threads: eix index age, unread news

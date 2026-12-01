@@ -64,6 +64,106 @@ pub fn scan(vdb: &Path) -> Vec<InstalledPkg> {
     out
 }
 
+/// One value Portage recorded for an installed package (`SLOT`, `USE`, `IUSE`, `repository`,
+/// `CFLAGS`, `BUILD_TIME`, `RDEPEND`, ...), whitespace-trimmed; `None` when the file is absent.
+pub fn read_var(pkg_dir: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(pkg_dir.join(name)).ok().map(|t| t.trim().to_string())
+}
+
+/// Directory of every installed instance, `(cpv, dir)`, without reading any file inside.
+pub fn instances(vdb: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut out = Vec::new();
+    for cat in std::fs::read_dir(vdb).into_iter().flatten().flatten() {
+        let c = cat.file_name().to_string_lossy().into_owned();
+        if c.starts_with('.') {
+            continue;
+        }
+        for p in std::fs::read_dir(cat.path()).into_iter().flatten().flatten() {
+            let pf = p.file_name().to_string_lossy().into_owned();
+            if pf.starts_with('.') || pf.starts_with("-MERGING-") || !p.path().is_dir() {
+                continue;
+            }
+            out.push((format!("{c}/{pf}"), p.path()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `CONTENTS` entries: (`obj` | `sym` | `dir` | `fif` | `dev`, path). Symlink targets are dropped.
+pub fn contents(pkg_dir: &Path) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(pkg_dir.join("CONTENTS")).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let (kind, rest) = l.split_once(' ')?;
+            let path = match kind {
+                // obj <path> <md5> <mtime>: the path may contain spaces
+                "obj" => rest.rsplitn(3, ' ').nth(2)?,
+                // sym <path> -> <target> <mtime>
+                "sym" => rest.split(" -> ").next()?,
+                _ => rest,
+            };
+            Some((kind.to_string(), path.to_string()))
+        })
+        .collect()
+}
+
+/// Installed packages whose CONTENTS list `path` (what `qfile` / `equery belongs` answer), read
+/// directly from the vdb. Directories are shared, so they are reported only when asked for exactly.
+pub fn owners(vdb: &Path, path: &str) -> Vec<String> {
+    let want = path.trim_end_matches('/');
+    instances(vdb)
+        .into_iter()
+        .filter(|(_, dir)| {
+            // cheap pre-filter before splitting lines
+            std::fs::read_to_string(dir.join("CONTENTS")).map_or(false, |t| t.contains(want)) && contents(dir).iter().any(|(_, p)| p == want)
+        })
+        .map(|(cpv, _)| cpv)
+        .collect()
+}
+
+pub const DEP_VARS: [&str; 5] = ["DEPEND", "RDEPEND", "BDEPEND", "PDEPEND", "IDEPEND"];
+
+/// Package atoms in a dependency string (USE conditionals, `||` groups and parentheses skipped;
+/// blockers dropped). In the vdb, conditionals are already resolved for the installed USE flags.
+pub fn dep_atoms(deps: &str) -> Vec<String> {
+    deps.split_whitespace()
+        .filter(|t| !matches!(*t, "(" | ")" | "||") && !t.ends_with('?') && !t.starts_with('!') && t.contains('/'))
+        .map(String::from)
+        .collect()
+}
+
+/// Dependencies Portage recorded for an installed package, per variable that is non-empty.
+pub fn deps_of(pkg_dir: &Path) -> Vec<(&'static str, Vec<String>)> {
+    DEP_VARS
+        .iter()
+        .filter_map(|v| read_var(pkg_dir, v).map(|t| (*v, dep_atoms(&t))))
+        .filter(|(_, a)| !a.is_empty())
+        .collect()
+}
+
+/// Installed packages that depend on `cp` (any version), with the variables naming it:
+/// what `qdepends -Q` / `equery depends` answer, from the vdb only.
+pub fn reverse_deps(vdb: &Path, cp: &str) -> Vec<(String, Vec<&'static str>)> {
+    let mut out = Vec::new();
+    for (cpv, dir) in instances(vdb) {
+        let mut via = Vec::new();
+        for v in DEP_VARS {
+            let Some(t) = read_var(&dir, v) else { continue };
+            if !t.contains(cp) {
+                continue;
+            }
+            if dep_atoms(&t).iter().any(|a| crate::workflow::autounmask::parse_atom(a).map_or(false, |x| x.cp == cp)) {
+                via.push(v);
+            }
+        }
+        if !via.is_empty() {
+            out.push((cpv, via));
+        }
+    }
+    out
+}
+
 /// Variables Portage may record about the build.
 pub const RECORDED_VARS: [&str; 5] = ["CFLAGS", "CXXFLAGS", "LDFLAGS", "FFLAGS", "FCFLAGS"];
 
@@ -111,5 +211,34 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].atom(), "app-editors/vim");
         assert_eq!(v[1].name, "vim-core");
+    }
+
+    #[test]
+    fn native_contents_owners_and_dependencies() {
+        let d = tempfile::tempdir().unwrap();
+        let vim = d.path().join("app-editors/vim-9.1");
+        let core = d.path().join("app-editors/vim-core-9.1");
+        let lib = d.path().join("dev-libs/libsodium-1.0.20");
+        for p in [&vim, &core, &lib] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(vim.join("CONTENTS"), "dir /usr/bin\nobj /usr/bin/vim 0123abcd 1700000000\nsym /usr/bin/vi -> vim 1700000000\nobj /usr/share/my file.txt ffff 1\n").unwrap();
+        std::fs::write(core.join("CONTENTS"), "dir /usr/bin\nobj /usr/share/vim/vimrc aa 1\n").unwrap();
+        std::fs::write(vim.join("RDEPEND"), ">=app-editors/vim-core-9.1 sys-libs/ncurses:0= !app-editors/vim-classic\n").unwrap();
+        std::fs::write(vim.join("DEPEND"), "|| ( dev-libs/libsodium:= dev-libs/other ) crypt? ( x/y )\n").unwrap();
+        std::fs::write(vim.join("USE"), "acl crypt\n").unwrap();
+        assert_eq!(owners(d.path(), "/usr/bin/vim"), ["app-editors/vim-9.1"]);
+        assert_eq!(owners(d.path(), "/usr/bin/vi"), ["app-editors/vim-9.1"]);
+        assert_eq!(owners(d.path(), "/usr/share/my file.txt"), ["app-editors/vim-9.1"]);
+        assert_eq!(owners(d.path(), "/usr/bin/").len(), 2, "shared directory");
+        assert!(owners(d.path(), "/usr/bin/vimx").is_empty());
+        assert_eq!(reverse_deps(d.path(), "app-editors/vim-core"), [("app-editors/vim-9.1".to_string(), vec!["RDEPEND"])]);
+        assert_eq!(reverse_deps(d.path(), "dev-libs/libsodium"), [("app-editors/vim-9.1".to_string(), vec!["DEPEND"])]);
+        assert!(reverse_deps(d.path(), "app-editors/vim-classic").is_empty(), "blockers are not dependencies");
+        let deps = deps_of(&vim);
+        assert_eq!(deps[0].0, "DEPEND");
+        assert_eq!(deps[0].1, ["dev-libs/libsodium:=", "dev-libs/other", "x/y"]);
+        assert_eq!(read_var(&vim, "USE").as_deref(), Some("acl crypt"));
+        assert_eq!(read_var(&vim, "BUILD_TIME"), None);
     }
 }

@@ -1,6 +1,6 @@
 //! Command orchestration shared by the CLI and the interactive dashboard.
 use crate::backend::eix::{index_state, stale_hint};
-use crate::backend::optional::{package_for, require_tool};
+use crate::backend::optional::require_tool;
 use crate::backend::{binpkg, vdb};
 use crate::cli::{VerifyArgs, AutounmaskArgs, BinpkgAction, BinpkgArgs, Cli, CleanArgs, Command, HistoryArgs, InfoArgs, RemoveArgs, SearchArgs, UpdateArgs};
 use crate::config::{BinpkgMode, Config};
@@ -40,6 +40,9 @@ pub struct RealRunner<'a> {
     pub last_lines: Vec<String>,
     /// Output of the first step (or precheck) that failed: what diagnosis and autounmask read.
     pub failed_lines: Option<Vec<String>>,
+    /// Summaries of `RunMode::Summarized` steps, repeated after the run: a later full-screen step
+    /// (the compact install screen) would otherwise hide them.
+    pub step_notes: Vec<(String, Vec<String>)>,
 }
 
 impl<'a> RealRunner<'a> {
@@ -57,6 +60,7 @@ impl<'a> RealRunner<'a> {
             mode: ui::detect_ui_mode(ctx.no_tui, ctx.cfg.ui.compact_install),
             last_lines: Vec::new(),
             failed_lines: None,
+            step_notes: Vec::new(),
         }
     }
     pub fn log_path(&self) -> Option<String> {
@@ -151,13 +155,16 @@ impl RealRunner<'_> {
     }
 
     /// Opt-in (`[tuning] collect`): sample while a merging emerge launched by port runs.
-    fn start_tuning(&self, step: &CommandStep) -> Option<(crate::tune::Sampler, u64)> {
+    fn start_tuning(&self, step: &CommandStep) -> Option<(crate::tune::Sampler, u64, u64)> {
         let merges = step.program == "emerge"
             && !step.arguments.iter().any(|a| matches!(a.as_str(), "--pretend" | "-p" | "--depclean" | "-c" | "--unmerge" | "-C" | "--info" | "--version" | "--sync"));
-        (self.ctx.cfg.tuning.collect && merges).then(|| (crate::tune::Sampler::start("/proc".into()), crate::runner::logging::now_secs_pub()))
+        (self.ctx.cfg.tuning.collect && merges).then(|| {
+            let offset = std::fs::metadata(&self.ctx.cfg.paths.emerge_log).map_or(0, |m| m.len());
+            (crate::tune::Sampler::start("/proc".into()), crate::runner::logging::now_secs_pub(), offset)
+        })
     }
 
-    fn finish_tuning(&self, (sampler, start): (crate::tune::Sampler, u64), outcome: &StepOutcome) {
+    fn finish_tuning(&self, (sampler, start, log_offset): (crate::tune::Sampler, u64, u64), outcome: &StepOutcome) {
         let (peaks, mut notes) = sampler.stop(); // the sampler ends as soon as emerge has exited
         let end = crate::runner::logging::now_secs_pub();
         let (proc, _) = crate::tune::read_proc(std::path::Path::new("/proc"));
@@ -170,7 +177,8 @@ impl RealRunner<'_> {
             }
         };
         let (jobs, load) = crate::tune::parse_jobs(env.get("EMERGE_DEFAULT_OPTS").map(String::as_str).unwrap_or(""));
-        let log_tail = std::fs::read_to_string(&self.ctx.cfg.paths.emerge_log).unwrap_or_default();
+        // only what this run appended (the log can be tens of megabytes)
+        let log_tail = crate::backend::emergelog::read_since(&self.ctx.cfg.paths.emerge_log, log_offset).map(|(t, _)| t).unwrap_or_default();
         let rec = crate::tune::RunRecord {
             ts: start,
             exit: match outcome { StepOutcome::Success => 0, StepOutcome::Failed(c) => *c, _ => 1 },
@@ -204,6 +212,9 @@ impl RealRunner<'_> {
                     let summary = summarize_step(&step.program, &r.lines);
                     for l in &summary {
                         println!("  {l}");
+                    }
+                    if !summary.is_empty() {
+                        self.step_notes.push((step.name.clone(), summary.clone()));
                     }
                     if r.code != 0 {
                         for l in r.lines.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
@@ -304,6 +315,14 @@ pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
     after_run(ctx, wf, report.exit_code() == 0, started.elapsed().as_secs(), log_offset);
     if wf.steps.len() > 1 || !report.complete() {
         println!("\n{}", report.summary());
+    }
+    if wf.steps.iter().any(|s| s.mode == RunMode::Progress) {
+        for (name, lines) in &runner.step_notes {
+            println!("{name}:");
+            for l in lines {
+                println!("  {l}");
+            }
+        }
     }
     let log = runner.log_path();
     if let Some(p) = &log {
@@ -820,7 +839,52 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
         println!("\n  More: port info {} --deps --rdeps --uses --files", a.package);
         return Ok(0);
     }
-    require_tool(&ctx.exec, "equery", "It provides dependency, USE and file information.")?;
+    // Installed: everything comes from the vdb (no subprocess). Not installed: equery.
+    let inst: Vec<(String, std::path::PathBuf)> = vdb::instances(&ctx.cfg.paths.vdb)
+        .into_iter()
+        .filter(|(cpv, _)| cpv.split_once('/').and_then(|(c, pf)| vdb::split_pf(pf).map(|(n, _)| format!("{c}/{n}"))).as_deref() == Some(key.as_str()))
+        .collect();
+    if !inst.is_empty() {
+        for (title, sub) in &wanted {
+            println!("\n── {title} ──");
+            for (cpv, dir) in &inst {
+                if inst.len() > 1 {
+                    println!("{cpv}:");
+                }
+                match *sub {
+                    "depgraph" => {
+                        for (var, atoms) in vdb::deps_of(dir) {
+                            println!("  {var}:");
+                            for a in atoms {
+                                println!("    {a}");
+                            }
+                        }
+                    }
+                    "depends" => {
+                        for (r, via) in vdb::reverse_deps(&ctx.cfg.paths.vdb, &key) {
+                            println!("  {r}  ({})", via.join(", "));
+                        }
+                    }
+                    "uses" => {
+                        let on: Vec<String> = vdb::read_var(dir, "USE").unwrap_or_default().split_whitespace().map(String::from).collect();
+                        for f in vdb::read_var(dir, "IUSE").unwrap_or_default().split_whitespace() {
+                            let f = f.trim_start_matches(['+', '-']);
+                            println!("  {} {f}", if on.iter().any(|u| u == f) { "+" } else { "-" });
+                        }
+                    }
+                    _ => {
+                        for (kind, path) in vdb::contents(dir) {
+                            if kind != "dir" {
+                                println!("  {path}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(0);
+    }
+    require_tool(&ctx.exec, "equery", "It provides dependency, USE and file information for packages that are not installed.")?;
     for (title, sub) in wanted {
         println!("\n── {title} ──");
         ctx.exec.run_inherit("equery", &[sub.to_string(), atom.clone()])?;
@@ -961,9 +1025,35 @@ pub fn cmd_raw_emerge_with(ctx: &Ctx, args: &[String], p: &mut dyn Prompter) -> 
     Ok(ctx.exec.run_inherit("emerge", &a.args)?.code())
 }
 
+/// Which installed package owns `path`: read from the vdb's CONTENTS files (no subprocess).
 pub fn cmd_belongs(ctx: &Ctx, path: &str) -> Result<i32> {
-    require_tool(&ctx.exec, "equery", &format!("Install {}.", package_for("equery")))?;
-    Ok(ctx.exec.run_inherit("equery", &["belongs".into(), path.into()])?.code())
+    let abs = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        std::env::current_dir().map(|d| d.join(path).display().to_string()).unwrap_or_else(|_| path.to_string())
+    };
+    let mut owners = vdb::owners(&ctx.cfg.paths.vdb, &abs);
+    // A symlinked directory on the way (e.g. /lib -> usr/lib) is recorded under its real path.
+    if owners.is_empty() {
+        if let Ok(real) = std::fs::canonicalize(&abs) {
+            let real = real.display().to_string();
+            if real != abs {
+                owners = vdb::owners(&ctx.cfg.paths.vdb, &real);
+            }
+        }
+    }
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({ "path": abs, "owners": owners }));
+        return Ok(if owners.is_empty() { 1 } else { 0 });
+    }
+    if owners.is_empty() {
+        println!("{abs}: not owned by any installed package");
+        return Ok(1);
+    }
+    for o in owners {
+        println!("{o}  ({abs})");
+    }
+    Ok(0)
 }
 
 pub fn cmd_binpkg(ctx: &Ctx, a: &BinpkgAction) -> Result<i32> {
@@ -1627,7 +1717,8 @@ pub fn cmd_rebuild_opts(ctx: &Ctx, package: &str, overrides: Vec<rebuild::Overri
     }
     println!("{}", crate::workflow::preview::render(&plan, &buckets));
     {
-        let hist = crate::extras::durations_by_name(&std::fs::read_to_string(&ctx.cfg.paths.emerge_log).unwrap_or_default());
+        let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+        let hist = crate::backend::emergelog::durations(&ctx.cfg.paths.emerge_log, &state);
         let names: Vec<String> = buckets.target.iter().chain(buckets.expected.iter()).map(|e| e.cat_pn.clone()).collect();
         println!("{}\n", crate::extras::render_eta(&crate::extras::eta(&hist, &names)));
     }
@@ -1895,15 +1986,14 @@ pub fn cmd_why(ctx: &Ctx, atom: &str) -> Result<i32> {
     } else {
         println!("{} is not in @world: it is installed as a dependency.", q.cat_pn);
     }
-    require_tool(&ctx.exec, "equery", "It is needed to list reverse dependencies.")?;
-    let r = ctx.exec.capture("equery", &["--quiet".into(), "depends".into(), q.cat_pn.clone()]).map_err(|e| PortError::Precondition(e.to_string()))?;
-    let deps: Vec<&str> = r.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // Reverse dependencies from the vdb's recorded *DEPEND files (no subprocess).
+    let deps = vdb::reverse_deps(&ctx.cfg.paths.vdb, &q.cat_pn);
     if deps.is_empty() {
         println!("Nothing installed depends on it.");
     } else {
         println!("Required by:");
-        for d in deps {
-            println!("  {d}");
+        for (cpv, via) in deps {
+            println!("  {cpv}  ({})", via.join(", "));
         }
     }
     Ok(0)
@@ -2027,9 +2117,7 @@ fn after_run(ctx: &Ctx, wf: &Workflow, ok: bool, secs: u64, log_offset: u64) {
     let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
     if ok {
         // only what this run appended: a byte offset, so back-to-back runs never double-count
-        let log = std::fs::read(&ctx.cfg.paths.emerge_log)
-            .map(|b| String::from_utf8_lossy(b.get(log_offset as usize..).unwrap_or(&b)).into_owned())
-            .unwrap_or_default();
+        let log = crate::backend::emergelog::read_since(&ctx.cfg.paths.emerge_log, log_offset).map(|(t, _)| t).unwrap_or_default();
         let n = crate::extras::completed_between(&log, 0, u64::MAX);
         if let Some(m) = crate::extras::record_merges(&crate::extras::counter_path(&state), n) {
             println!("Milestone: {m} packages merged through port.");

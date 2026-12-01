@@ -30,11 +30,12 @@ fn world_and_why_are_read_only_and_work_without_root() {
     let (d, ctx) = env();
     let before = std::fs::read_to_string(d.path().join("world")).unwrap();
     assert_eq!(cmd_world(&ctx).unwrap(), 0);
-    write_script(&d.path().join("bin"), "equery", "echo \"$@\" > \"$0.args\"; echo app-editors/gvim-9.1.0");
+    // reverse dependencies come from the vdb; no external tool is run
+    std::fs::write(d.path().join("vdb/app-editors/vim-9.1.0/RDEPEND"), "x11-libs/libdrm:0= sys-libs/ncurses\n").unwrap();
+    write_script(&d.path().join("bin"), "equery", "touch \"$0.ran\"");
     assert_eq!(cmd_why(&ctx, "app-editors/vim").unwrap(), 0);
     assert_eq!(cmd_why(&ctx, "x11-libs/libdrm").unwrap(), 0);
-    let args = std::fs::read_to_string(d.path().join("bin/equery.args")).unwrap();
-    assert!(args.contains("depends") && args.contains("x11-libs/libdrm"));
+    assert!(!d.path().join("bin/equery.ran").exists(), "equery is not needed any more");
     assert_eq!(std::fs::read_to_string(d.path().join("world")).unwrap(), before);
 }
 
@@ -92,4 +93,15 @@ fn news_uses_count_first_and_survives_a_failing_list() {
     write_script(&d.path().join("bin"), "eselect", "case \"$2\" in count) echo 2;; *) echo 'cannot read news dir' >&2; exit 1;; esac");
     let e = cmd_news(&ctx).unwrap_err().to_string();
     assert!(e.contains("cannot read news dir"), "{e}");
+}
+
+#[test]
+fn belongs_reads_contents_from_the_vdb() {
+    use port_cli::commands::cmd_belongs;
+    let (d, ctx) = env();
+    std::fs::write(d.path().join("vdb/app-editors/vim-9.1.0/CONTENTS"), "dir /usr/bin\nobj /usr/bin/vim abc 1\n").unwrap();
+    write_script(&d.path().join("bin"), "equery", "touch \"$0.ran\"");
+    assert_eq!(cmd_belongs(&ctx, "/usr/bin/vim").unwrap(), 0);
+    assert_eq!(cmd_belongs(&ctx, "/usr/bin/nothing-here").unwrap(), 1);
+    assert!(!d.path().join("bin/equery.ran").exists());
 }

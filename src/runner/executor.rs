@@ -118,6 +118,7 @@ impl Executor {
 
     /// Runs to completion capturing stdout/stderr; stdin is closed.
     pub fn capture(&self, program: &str, args: &[String]) -> io::Result<Captured> {
+        let _timed = Timed::start(program, args);
         let out = self
             .command(program, args)?
             .stdin(Stdio::null())
@@ -131,6 +132,7 @@ impl Executor {
 
     /// Like `capture` but kills the child after `timeout` and returns `ErrorKind::TimedOut`.
     pub fn capture_timeout(&self, program: &str, args: &[String], timeout: std::time::Duration) -> io::Result<Captured> {
+        let _timed = Timed::start(program, args);
         use std::io::Read;
         let mut child = self
             .command(program, args)?
@@ -170,6 +172,7 @@ impl Executor {
 
     /// Like `capture`, with extra environment variables for the child only.
     pub fn capture_env(&self, program: &str, args: &[String], env: &[(String, String)]) -> io::Result<Captured> {
+        let _timed = Timed::start(program, args);
         let mut cmd = self.command(program, args)?;
         for (k, v) in env {
             cmd.env(k, v);
@@ -201,4 +204,26 @@ pub fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p)
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+/// `PORT_TIMING=1`: every captured external command reports its wall time on stderr when it ends,
+/// so slow tools (Python start-up) show up in measurements. Costs one env lookup otherwise.
+struct Timed {
+    label: Option<String>,
+    t0: std::time::Instant,
+}
+
+impl Timed {
+    fn start(program: &str, args: &[String]) -> Self {
+        let label = crate::timing::on().then(|| format!("{program} {}", args.join(" ")));
+        Timed { label, t0: std::time::Instant::now() }
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some(l) = &self.label {
+            eprintln!("[timing] external {:>6} ms  {l}", self.t0.elapsed().as_millis());
+        }
+    }
 }

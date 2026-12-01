@@ -49,7 +49,7 @@ pub enum Command {
         #[arg(allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Find which installed package owns a file (needs equery)
+    /// Find which installed package owns a file (read from the package database; no extra tools)
     Belongs { path: String },
     /// Review and apply (or revert) Portage's keyword/USE/license/mask suggestions
     Autounmask(AutounmaskArgs),

@@ -155,7 +155,7 @@ mod tests {
     use super::*;
 
     fn fact(task: Task, state: State, count: Option<u64>) -> Fact {
-        Fact { task, state, detail: "x".into(), count, elapsed_ms: 0 }
+        Fact { task, state, detail: "x".into(), count, elapsed_ms: 0, provisional: false }
     }
 
     #[test]

@@ -360,19 +360,28 @@ pub fn pick_actions(theme: &Theme, bin: &mut BinpkgMode, banner: Vec<String>, mo
             let Some(fd) = feed.as_mut() else { return Tick::default() };
             let mut changed = false;
             while let Ok(f) = fd.rx.try_recv() {
-                crate::timing::mark(&format!("check done: {} ({} ms)", f.task.name(), f.elapsed_ms));
+                crate::timing::mark(&format!("check {}: {} ({} ms)", if f.provisional { "cached" } else { "done" }, f.task.name(), f.elapsed_ms));
+                // a refreshed fact replaces the provisional (cached) one for the same check
+                got.retain(|g| g.task != f.task);
                 got.push(f);
                 changed = true;
             }
             if changed {
-                if got.len() >= fd.expected {
+                d.banner = (fd.banner)(&got);
+                if got.iter().filter(|g| !g.provisional).count() >= fd.expected {
                     d.status = crate::preflight::summary_line(&got);
                     d.banner = (fd.banner)(&got);
                     crate::timing::mark("all checks done");
                     feed = None;
                     return Tick { changed: true, pending: false };
                 }
-                d.status = format!("Checking system in the background… {}/{}", got.len(), fd.expected);
+                let done = got.iter().filter(|g| !g.provisional).count();
+                let cached: Vec<String> = got.iter().filter(|g| g.provisional).map(|g| format!("{}: {}", g.task.name(), g.detail)).collect();
+                d.status = if cached.is_empty() {
+                    format!("Checking system in the background… {done}/{}", fd.expected)
+                } else {
+                    format!("Checking system in the background… {done}/{}  ·  {}", fd.expected, cached.join(" · "))
+                };
             }
             Tick { changed, pending: true }
         };

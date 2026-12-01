@@ -30,6 +30,8 @@ pub struct Fact {
     pub count: Option<u64>,
     /// How long the check took (shown by `port doctor --timings`-style diagnostics and PORT_TIMING).
     pub elapsed_ms: u64,
+    /// A cached value whose inputs changed: shown at once, replaced when the refresh finishes.
+    pub provisional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +93,7 @@ pub fn free_bytes(p: &std::path::Path) -> Option<u64> {
 }
 
 fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fact {
-    let fact = |state, detail: String, count| Fact { task, state, detail, count, elapsed_ms: 0 };
+    let fact = |state, detail: String, count| Fact { task, state, detail, count, elapsed_ms: 0, provisional: false };
     let unavailable = |why: String| fact(State::Unavailable, why, None);
     match task {
         Task::EixIndex => {
@@ -197,7 +199,7 @@ pub fn run_tasks(tasks: &[Task], cfg: &Config, exec: &Executor, timeout: Duratio
     tasks
         .iter()
         .zip(slots)
-        .map(|(t, f)| f.unwrap_or(Fact { task: *t, state: State::Unavailable, detail: "unavailable".into(), count: None, elapsed_ms: 0 }))
+        .map(|(t, f)| f.unwrap_or(Fact { task: *t, state: State::Unavailable, detail: "unavailable".into(), count: None, elapsed_ms: 0, provisional: false }))
         .collect()
 }
 
@@ -212,29 +214,82 @@ pub fn summary_line(facts: &[Fact]) -> String {
     if parts.is_empty() { "Preflight: all checks clean".into() } else { format!("Preflight: {}", parts.join(" · ")) }
 }
 
-/// Cached results for slow checks (advisories take seconds: `glsa-check` starts Python and scans the
-/// package database). A fresh cache entry is used at startup; a stale one triggers a background refresh.
-pub const CACHE_TTL_SECS: u64 = 6 * 3600;
+/// Cached results for the slow checks (advisories and news start Python: seconds). A cached value
+/// is keyed on what the result depends on, not on its age:
+/// - advisories: the GLSA directory of the repository and the installed-package database;
+/// - news: the news directories of the repositories and the news read/skip state.
+/// When the key still matches, the value is current and no command runs. When it does not, the old
+/// value is shown at once (labelled "as of HH:MM") and refreshed in the background
+/// (stale-while-revalidate).
+pub fn cached(t: Task) -> bool {
+    matches!(t, Task::Glsa | Task::News)
+}
+
+fn mtime_ns(p: &std::path::Path) -> u128 {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
+}
+
+/// Newest mtime of `dir` and its direct subdirectories (adding or removing a package changes its
+/// category directory in the vdb).
+fn tree_mtime(dir: &std::path::Path) -> u128 {
+    let own = mtime_ns(dir);
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().map_or(false, |t| t.is_dir())).map(|e| mtime_ns(&e.path())).fold(own, u128::max)
+}
+
+/// What the cached result of `t` depends on, as a short string; `None` for uncached tasks.
+pub fn input_key(t: Task, cfg: &Config) -> Option<String> {
+    let repos: Vec<std::path::PathBuf> = std::fs::read_dir(&cfg.paths.repos_dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    match t {
+        Task::Glsa => {
+            let glsa: u128 = repos.iter().map(|r| mtime_ns(&r.join("metadata/glsa"))).max().unwrap_or(0);
+            Some(format!("glsa={glsa};vdb={}", tree_mtime(&cfg.paths.vdb)))
+        }
+        Task::News => {
+            let news: u128 = repos.iter().map(|r| tree_mtime(&r.join("metadata/news"))).max().unwrap_or(0);
+            // /var/lib/gentoo/news: read/unread/skip state, next to /var/lib/portage
+            let state = cfg.paths.world_file.parent().and_then(|p| p.parent()).map(|p| p.join("gentoo/news")).unwrap_or_default();
+            let read_state = std::fs::read_dir(&state).into_iter().flatten().flatten().map(|e| mtime_ns(&e.path())).fold(mtime_ns(&state), u128::max);
+            Some(format!("news={news};state={read_state}"))
+        }
+        _ => None,
+    }
+}
 
 fn cache_file(state: &std::path::Path, t: Task) -> std::path::PathBuf {
     state.join(format!("preflight-{}.cache", match t { Task::Glsa => "glsa", Task::News => "news", _ => "other" }))
 }
 
-/// `ts|count|detail` for an Attention/Clean fact; Unavailable results are never cached.
-pub fn cache_store(state: &std::path::Path, f: &Fact, now: u64) {
-    if f.state == State::Unavailable || f.task != Task::Glsa {
+/// `key|ts|state|count|detail` for a Clean/Attention fact; Unavailable results are never cached.
+pub fn cache_store(state: &std::path::Path, f: &Fact, key: &str, now: u64) {
+    if f.state == State::Unavailable || !cached(f.task) || key.contains('|') {
         return;
     }
-    let line = format!("{now}|{}|{}|{}", if f.state == State::Clean { "clean" } else { "attention" }, f.count.map_or(String::new(), |c| c.to_string()), f.detail.replace('\n', " "));
-    if let Some(d) = state.parent().map(|_| state) {
-        let _ = std::fs::create_dir_all(d);
+    let line = format!("{key}|{now}|{}|{}|{}", if f.state == State::Clean { "clean" } else { "attention" }, f.count.map_or(String::new(), |c| c.to_string()), f.detail.replace('\n', " "));
+    let _ = std::fs::create_dir_all(state);
+    let tmp = cache_file(state, f.task).with_extension("tmp");
+    if std::fs::write(&tmp, line).is_ok() {
+        let _ = std::fs::rename(&tmp, cache_file(state, f.task));
     }
-    let _ = std::fs::write(cache_file(state, f.task), line);
 }
 
-pub fn cache_load(state: &std::path::Path, t: Task, now: u64) -> Option<Fact> {
+/// Local wall-clock `HH:MM` of an epoch time.
+pub fn local_hm(ts: u64) -> String {
+    let t = ts as libc::time_t;
+    // SAFETY: localtime_r only writes into the zeroed struct we pass.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        let (_, _, _, h, m, _) = crate::runner::logging::civil_from_epoch(ts);
+        return format!("{h:02}:{m:02} UTC");
+    }
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+/// The cached fact and whether it is current (its key matches `key`). A non-current fact is
+/// marked provisional and labelled with the time it was checked.
+pub fn cache_load(state: &std::path::Path, t: Task, key: &str) -> Option<(Fact, bool)> {
     let text = std::fs::read_to_string(cache_file(state, t)).ok()?;
-    let mut it = text.trim_end().splitn(4, '|');
+    let mut it = text.trim_end().splitn(5, '|');
+    let stored_key = it.next()?;
     let ts: u64 = it.next()?.parse().ok()?;
     let st = match it.next()? {
         "clean" => State::Clean,
@@ -243,27 +298,31 @@ pub fn cache_load(state: &std::path::Path, t: Task, now: u64) -> Option<Fact> {
     };
     let count = it.next()?.parse().ok();
     let detail = it.next()?.to_string();
-    (now.saturating_sub(ts) < CACHE_TTL_SECS && ts <= now + 60).then(|| Fact {
-        task: t,
-        state: st,
-        detail: format!("{detail} (checked {} ago)", crate::extras::hms(now - ts).replace(" 00m", "").trim()),
-        count,
-        elapsed_ms: 0,
-    })
+    let current = stored_key == key;
+    let label = if current { format!("as of {}", local_hm(ts)) } else { format!("as of {}, refreshing…", local_hm(ts)) };
+    Some((Fact { task: t, state: st, detail: format!("{detail} ({label})"), count, elapsed_ms: 0, provisional: !current }, current))
 }
 
 /// Starts every whitelisted check on its own thread and returns a channel that yields each fact as
-/// soon as it is ready. Nothing blocks the caller. Slow advisory results come from the cache when fresh.
+/// soon as it is ready. Nothing blocks the caller. Cached checks answer from the cache: a current
+/// entry ends the check, a stale one is sent as provisional and followed by the refreshed fact.
+/// `expected` counts final (non-provisional) facts.
 pub fn spawn_all(cfg: &Config, exec: &Executor, timeout: Duration, state_dir: std::path::PathBuf) -> (std::sync::mpsc::Receiver<Fact>, usize) {
     let (tx, rx) = channel();
-    let now = crate::runner::logging::now_secs_pub();
     for t in WHITELIST {
         let (tx, cfg, exec, state) = (tx.clone(), cfg.clone(), exec.clone(), state_dir.clone());
         std::thread::spawn(move || {
-            if t == Task::Glsa {
-                if let Some(f) = cache_load(&state, t, now) {
-                    let _ = tx.send(f);
-                    return;
+            let key = input_key(t, &cfg);
+            if let Some(k) = &key {
+                match cache_load(&state, t, k) {
+                    Some((f, true)) => {
+                        let _ = tx.send(f);
+                        return;
+                    }
+                    Some((f, false)) => {
+                        let _ = tx.send(f);
+                    }
+                    None => {}
                 }
             }
             let t0 = Instant::now();
@@ -272,8 +331,11 @@ pub fn spawn_all(cfg: &Config, exec: &Executor, timeout: Duration, state_dir: st
                     f.elapsed_ms = t0.elapsed().as_millis() as u64;
                     f
                 })
-                .unwrap_or(Fact { task: t, state: State::Unavailable, detail: "unavailable".into(), count: None, elapsed_ms: 0 });
-            cache_store(&state, &fact, crate::runner::logging::now_secs_pub());
+                .unwrap_or(Fact { task: t, state: State::Unavailable, detail: "unavailable".into(), count: None, elapsed_ms: 0, provisional: false });
+            if let Some(k) = &key {
+                // the inputs may have changed while the check ran: store under the key read before it
+                cache_store(&state, &fact, k, crate::runner::logging::now_secs_pub());
+            }
             let _ = tx.send(fact);
         });
     }
@@ -284,19 +346,50 @@ pub fn spawn_all(cfg: &Config, exec: &Executor, timeout: Duration, state_dir: st
 mod cache_tests {
     use super::*;
 
+    fn cfg_in(root: &std::path::Path) -> Config {
+        let mut c = Config::default();
+        c.paths.repos_dir = root.join("repos");
+        c.paths.vdb = root.join("vdb");
+        c.paths.world_file = root.join("lib/portage/world");
+        for d in ["repos/gentoo/metadata/glsa", "repos/gentoo/metadata/news/2026-01-01-x", "vdb/app-editors", "lib/gentoo/news"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        c
+    }
+
     #[test]
-    fn cache_roundtrip_expiry_and_never_caches_unavailable() {
+    fn key_follows_inputs_not_age() {
         let d = tempfile::tempdir().unwrap();
-        let f = Fact { task: Task::Glsa, state: State::Attention, detail: "2 affecting this system".into(), count: Some(2), elapsed_ms: 5000 };
-        cache_store(d.path(), &f, 1000);
-        let g = cache_load(d.path(), Task::Glsa, 1000 + 600).unwrap();
+        let cfg = cfg_in(d.path());
+        let k1 = input_key(Task::Glsa, &cfg).unwrap();
+        let n1 = input_key(Task::News, &cfg).unwrap();
+        assert_eq!(input_key(Task::Glsa, &cfg).unwrap(), k1, "stable while nothing changes");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(d.path().join("vdb/app-editors/vim-9.1")).unwrap();
+        assert_ne!(input_key(Task::Glsa, &cfg).unwrap(), k1, "installing a package changes the advisory key");
+        assert_eq!(input_key(Task::News, &cfg).unwrap(), n1, "but not the news key");
+        std::fs::write(d.path().join("lib/gentoo/news/news-gentoo.unread"), "").unwrap();
+        assert_ne!(input_key(Task::News, &cfg).unwrap(), n1, "reading news changes the news key");
+        assert!(input_key(Task::DiskSpace, &cfg).is_none());
+    }
+
+    #[test]
+    fn current_stale_and_never_unavailable() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fact { task: Task::Glsa, state: State::Attention, detail: "2 affecting this system".into(), count: Some(2), elapsed_ms: 5000, provisional: false };
+        cache_store(d.path(), &f, "k1", 1000);
+        let (g, cur) = cache_load(d.path(), Task::Glsa, "k1").unwrap();
+        assert!(cur && !g.provisional);
         assert_eq!((g.state.clone(), g.count), (State::Attention, Some(2)));
-        assert!(g.detail.contains("2 affecting") && g.detail.contains("checked"));
-        assert!(cache_load(d.path(), Task::Glsa, 1000 + CACHE_TTL_SECS + 1).is_none(), "expired");
-        let u = Fact { task: Task::Glsa, state: State::Unavailable, detail: "x".into(), count: None, elapsed_ms: 0 };
+        assert!(g.detail.contains("2 affecting") && g.detail.contains("as of"));
+        let (s, cur) = cache_load(d.path(), Task::Glsa, "k2").unwrap();
+        assert!(!cur && s.provisional && s.detail.contains("refreshing"));
+        let u = Fact { task: Task::Glsa, state: State::Unavailable, detail: "x".into(), count: None, elapsed_ms: 0, provisional: false };
         let d2 = tempfile::tempdir().unwrap();
-        cache_store(d2.path(), &u, 1);
-        assert!(cache_load(d2.path(), Task::Glsa, 2).is_none());
-        assert!(cache_load(d.path(), Task::News, 1100).is_none(), "only advisories are cached");
+        cache_store(d2.path(), &u, "k", 1);
+        assert!(cache_load(d2.path(), Task::Glsa, "k").is_none());
+        let disk = Fact { task: Task::DiskSpace, ..f.clone() };
+        cache_store(d2.path(), &disk, "k", 1);
+        assert!(cache_load(d2.path(), Task::DiskSpace, "k").is_none(), "only slow checks are cached");
     }
 }
