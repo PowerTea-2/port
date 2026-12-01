@@ -23,11 +23,13 @@ fn notify_send_receives_a_sanitized_message_and_the_users_bus() {
     let (d, ctx) = env();
     write_script(&d.path().join("bin"), "notify-send", &format!("echo \"$@\" > '{0}/n.args'; echo \"$DBUS_SESSION_BUS_ADDRESS $XDG_RUNTIME_DIR\" > '{0}/n.env'", d.path().display()));
     let (s, b) = notify::message("Update", true, 900);
-    assert!(notify::send(&ctx.exec, Some(0), &s, &b));
+    // Target the current uid: switching to another uid needs root, and the suite also runs as a user.
+    let me = unsafe { libc::geteuid() };
+    assert!(notify::send(&ctx.exec, Some(me), &s, &b));
     let a = std::fs::read_to_string(d.path().join("n.args")).unwrap();
     assert!(a.contains("--app-name=port") && a.contains("Update finished after 15m"), "{a}");
     let e = std::fs::read_to_string(d.path().join("n.env")).unwrap();
-    assert!(e.contains("unix:path=/run/user/0/bus"), "{e}");
+    assert!(e.contains(&format!("unix:path=/run/user/{me}/bus")), "{e}");
     // missing notify-send is a quiet false, not an error
     std::fs::remove_file(d.path().join("bin/notify-send")).unwrap();
     assert!(!notify::send(&ctx.exec, None, "a", "b"));

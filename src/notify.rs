@@ -29,7 +29,10 @@ pub fn send(exec: &Executor, uid: Option<u32>, summary: &str, body: &str) -> boo
     }
     let Ok(mut cmd) = exec.command_for("notify-send", &["--app-name=port".to_string(), summary.to_string(), body.to_string()]) else { return false };
     if let Some(u) = uid {
-        cmd.uid(u).gid(u32::MAX.min(u)); // gid falls back to the uid; the user's primary group is not looked up
+        // SAFETY: geteuid has no preconditions.
+        if u != unsafe { libc::geteuid() } {
+            cmd.uid(u).gid(u32::MAX.min(u)); // gid falls back to the uid; the user's primary group is not looked up
+        }
         cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{u}"));
         cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{u}/bus"));
     }
