@@ -15,7 +15,7 @@ pub struct Cli {
     /// Resolve and preview only: print what would run and exit 0 without changing anything
     #[arg(long, global = true, alias = "check")]
     pub dry_run: bool,
-    /// Machine-readable output for check, doctor, world, stats, news and clean --report
+    /// Machine-readable output for check, doctor (and doctor --report), world, stats, news, clean --report and autounmask list
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -70,7 +70,14 @@ pub enum Command {
     /// Cumulative merge statistics from emerge.log
     Stats,
     /// Check the environment: Portage version, tools, config, directories, privileges
-    Doctor,
+    Doctor {
+        /// Print a paste-ready bug report instead: emerge --info, tool versions, failed log tail
+        #[arg(long)]
+        report: bool,
+        /// Build log to include (default: the newest build.log under PORTAGE_TMPDIR)
+        #[arg(long, requires = "report")]
+        log: Option<std::path::PathBuf>,
+    },
     /// Edit a file under /etc/portage with your editor, under a lock (needs root)
     Edit { file: String },
     /// List GLSA security advisories affecting this system (read-only)
@@ -263,18 +270,38 @@ impl BinpkgArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct AutounmaskArgs {
-    /// Packages (names or atoms) to check
+    #[command(subcommand)]
+    pub action: Option<AutounmaskAction>,
+    /// Packages (names or atoms) to check without installing
     pub packages: Vec<String>,
-    /// Remove every block port previously added
-    #[arg(long, conflicts_with_all = ["packages", "list", "tidy"])]
+    /// Same as `autounmask revert --all` (kept for older scripts)
+    #[arg(long, hide = true, conflicts_with_all = ["packages", "list", "tidy"])]
     pub revert: bool,
-    /// Show every entry port has added (no root needed)
-    #[arg(long, conflicts_with_all = ["packages", "tidy"])]
+    /// Same as `autounmask list`
+    #[arg(long, hide = true, conflicts_with_all = ["packages", "tidy"])]
     pub list: bool,
-    /// Remove entries port added that no longer match any available or installed version
-    #[arg(long, conflicts_with = "packages")]
+    /// Same as `autounmask tidy`
+    #[arg(long, hide = true, conflicts_with = "packages")]
     pub tidy: bool,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum AutounmaskAction {
+    /// Show every entry port added under /etc/portage, with mode, creation time and build result (no root needed)
+    List,
+    /// Remove entries port added: by number (3 or #3), exact entry line, or category/package
+    Revert {
+        /// Entry numbers from `autounmask list`, exact entry lines, or category/package
+        #[arg(required_unless_present = "all")]
+        targets: Vec<String>,
+        /// Remove every entry and block port added
+        #[arg(long, conflicts_with = "targets")]
+        all: bool,
+    },
+    /// Remove entries whose version is gone from every repository and is not installed
+    Tidy,
 }
 
 #[derive(Args, Debug, Default)]

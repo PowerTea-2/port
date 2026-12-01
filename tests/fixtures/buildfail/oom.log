@@ -1,0 +1,6 @@
+# Synthetic: compiler killed by the OOM killer
+[1834/22011] /usr/bin/x86_64-pc-linux-gnu-g++ -O2 -pipe -c ../../v8/src/compiler/pipeline.cc
+FAILED: obj/v8/v8_turbofan/pipeline.o
+x86_64-pc-linux-gnu-g++: fatal error: Killed signal terminated program cc1plus
+compilation terminated.
+ninja: build stopped: subcommand failed.

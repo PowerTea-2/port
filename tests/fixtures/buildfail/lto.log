@@ -1,0 +1,5 @@
+# Synthetic: LTO failure
+lto1: fatal error: bytecode stream in file 'libbar.a' generated with LTO version 13.1 instead of the expected 14.0
+compilation terminated.
+lto-wrapper: fatal error: x86_64-pc-linux-gnu-gcc returned 1 exit status
+/usr/bin/ld: error: lto-wrapper failed

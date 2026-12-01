@@ -2,11 +2,141 @@
 //! already failed (no extra probes). Every diagnosis names what Portage said and the next step;
 //! nothing here changes the system.
 
-/// Something port can offer to do about a failure (always confirmed first).
+/// Something port can offer to do about a failure. Every retry is shown as the exact command
+/// first and runs only after a keypress; each is offered at most once per run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retry {
-    /// Run the failed step again with `--backtrack=N`.
+    /// Resolution: run the failed step again with `--backtrack=N`.
     Backtrack(u32),
+    /// Resolution: same command with `--verbose-conflicts` (more detail, rarely a fix by itself).
+    VerboseConflicts,
+    /// Resolution: same command with `--complete-graph`.
+    CompleteGraph,
+    /// Resolution: same command with `--exclude <cp>` (leave that package out of this run).
+    Exclude(String),
+    /// Build (Tier 1): same command with `MAKEOPTS=-j1` in emerge's environment only.
+    Jobs1,
+    /// Build (Tier 1): `-O2` without LTO for `cp` only, via a marked package.env block
+    /// (journaled, revertible with `port autounmask revert`).
+    SafeFlags(String),
+}
+
+impl Retry {
+    pub fn label(&self) -> String {
+        match self {
+            Retry::Backtrack(n) => format!("search deeper (--backtrack={n})"),
+            Retry::VerboseConflicts => "show the full conflict (--verbose-conflicts)".into(),
+            Retry::CompleteGraph => "consider the complete dependency graph (--complete-graph)".into(),
+            Retry::Exclude(cp) => format!("leave {cp} out of this run (--exclude {cp})"),
+            Retry::Jobs1 => "retry once with one make job (MAKEOPTS=-j1, this run only)".into(),
+            Retry::SafeFlags(cp) => format!("build {cp} with -O2 and without LTO (marked package.env block, revertible)"),
+        }
+    }
+    /// Extra emerge arguments (inserted before the package arguments).
+    pub fn args(&self) -> Vec<String> {
+        match self {
+            Retry::Backtrack(n) => vec![format!("--backtrack={n}")],
+            Retry::VerboseConflicts => vec!["--verbose-conflicts".into()],
+            Retry::CompleteGraph => vec!["--complete-graph".into()],
+            Retry::Exclude(cp) => vec![format!("--exclude={cp}")],
+            Retry::Jobs1 | Retry::SafeFlags(_) => Vec::new(),
+        }
+    }
+    /// Environment for emerge's child process only.
+    pub fn env(&self) -> Vec<(String, String)> {
+        match self {
+            Retry::Jobs1 => vec![("MAKEOPTS".into(), "-j1".into())],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// What a failed build log looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildFailure {
+    ParallelMake,
+    OutOfMemory,
+    DiskFull,
+    FlagsOrLto,
+    Other,
+}
+
+impl BuildFailure {
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildFailure::ParallelMake => "parallel-make race",
+            BuildFailure::OutOfMemory => "out of memory",
+            BuildFailure::DiskFull => "disk full",
+            BuildFailure::FlagsOrLto => "compiler flags or LTO",
+            BuildFailure::Other => "other",
+        }
+    }
+}
+
+/// Classifies the tail of a failed build log (most specific first).
+pub fn classify_build(lines: &[String]) -> BuildFailure {
+    let low: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let any = |pats: &[&str]| low.iter().any(|l| pats.iter().any(|p| l.contains(p)));
+    if any(&["no space left on device", "disk quota exceeded"]) {
+        return BuildFailure::DiskFull;
+    }
+    if any(&[
+        "killed signal terminated program",
+        "internal compiler error: killed",
+        "fatal error: killed",
+        "out of memory",
+        "cannot allocate memory",
+        "virtual memory exhausted",
+        "std::bad_alloc",
+    ]) {
+        return BuildFailure::OutOfMemory;
+    }
+    if any(&[
+        "lto-wrapper: fatal error",
+        "lto1: fatal error",
+        "lto1: internal compiler error",
+        "plugin needed to handle lto object",
+        "bytecode stream",
+        "unrecognized command-line option",
+        "unrecognized command line option",
+        "error: unknown argument",
+        "unsupported option",
+        "-werror=lto-type-mismatch",
+        "-wodr",
+    ]) {
+        return BuildFailure::FlagsOrLto;
+    }
+    let parallel = any(&["waiting for unfinished jobs", "ninja: build stopped", "make: *** [", "make[1]: ***", "gmake"]);
+    let missing_generated = any(&[
+        "no rule to make target",
+        "text file busy",
+        "file truncated",
+        "file format not recognized",
+        "fatal error: ",
+    ]) && any(&[".h: no such file or directory", "no rule to make target", "text file busy", "file truncated", "file format not recognized", ".mod: no such file"]);
+    if parallel && missing_generated {
+        return BuildFailure::ParallelMake;
+    }
+    BuildFailure::Other
+}
+
+/// The failed output plus the last `n` lines of the build log it names, if readable.
+pub fn with_build_log(lines: &[String], n: usize) -> Vec<String> {
+    let mut out = lines.to_vec();
+    if let Some(p) = build_log_path(lines) {
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            let v: Vec<&str> = t.lines().collect();
+            out.extend(v[v.len().saturating_sub(n)..].iter().map(|l| crate::runner::term::strip_ansi(l)));
+        }
+    }
+    out
+}
+
+pub fn build_log_path(lines: &[String]) -> Option<String> {
+    lines.iter().find_map(|l| {
+        let i = l.find("build log is located at")?;
+        quoted(&l[i..]).or_else(|| l[i..].split('\'').nth(1).map(String::from))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,12 +144,12 @@ pub struct Diagnosis {
     pub title: String,
     pub detail: Vec<String>,
     pub next: Vec<String>,
-    pub retry: Option<Retry>,
+    pub retries: Vec<Retry>,
 }
 
 impl Diagnosis {
     fn new(title: impl Into<String>) -> Self {
-        Self { title: title.into(), detail: Vec::new(), next: Vec::new(), retry: None }
+        Self { title: title.into(), detail: Vec::new(), next: Vec::new(), retries: Vec::new() }
     }
     fn detail(mut self, d: impl Into<String>) -> Self {
         self.detail.push(d.into());
@@ -68,6 +198,7 @@ fn mask_reason(l: &str) -> Option<(String, String)> {
 pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
     let mut out: Vec<Diagnosis> = Vec::new();
     let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
+    let has_arg = |a: &str| args.iter().any(|x| x == a || x.starts_with(&format!("{a}=")));
     let backtrack_tried = args.iter().any(|a| a.strip_prefix("--backtrack=").and_then(|n| n.parse::<u32>().ok()).map_or(false, |n| n >= DEEP_BACKTRACK));
 
     // Not found at all.
@@ -162,14 +293,18 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
     if slot || skipped {
         let mut d = Diagnosis::new(if slot { "Slot conflict: two versions of a package are wanted at once" } else { "Some updates were skipped" });
         d = d.detail("Portage stopped searching for a solution before finding one.");
+        let conflicted = conflict_packages(lines);
+        for c in &conflicted {
+            d = d.detail(format!("in conflict: {c}"));
+        }
         if !backtrack_tried {
-            d = d.next(format!("Retry with a deeper search (--backtrack={DEEP_BACKTRACK}); port can do this for you."));
-            d.retry = Some(Retry::Backtrack(DEEP_BACKTRACK));
+            d.retries.push(Retry::Backtrack(DEEP_BACKTRACK));
         } else {
             d = d
                 .next("A deeper search did not help. Update the packages named in the conflict first, one at a time.")
                 .next("Or rebuild against the new version:  sudo port raw-emerge -av1 <package from the conflict>");
         }
+        resolution_retries(&mut d, args, &conflicted, &has_arg);
         out.push(d);
     }
 
@@ -193,10 +328,11 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
                 None => Some(a.to_string()).filter(|x| x.contains('/')),
             }
         });
-        d = d.next(match blocked {
+        d = d.next(match &blocked {
             Some(p) if !p.is_empty() => format!("If you no longer need it, remove the package in the way first:  sudo port remove {p}"),
             _ => "Remove one of the blocking packages first (sudo port remove <pkg>), then try again.".into(),
         });
+        resolution_retries(&mut d, args, &[], &has_arg);
         out.push(d);
     }
 
@@ -233,36 +369,51 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
         );
     }
 
-    // Build failure.
+    // Build failure (Phase 5: classify the log tail, offer reversible Tier 1 retries).
     if let Some(l) = lines.iter().find(|l| l.contains("* ERROR:") && l.contains("failed (")) {
         let after = l.split_once("ERROR:").map(|x| x.1.trim()).unwrap_or("");
         let pkg = cpv_of(after.split_whitespace().next().unwrap_or(""));
+        let cp = cp_of(&pkg);
         let phase = after.split_once("failed (").and_then(|x| x.1.split_once(" phase")).map(|x| x.0.to_string()).unwrap_or_default();
-        let log = lines.iter().find_map(|l| {
-            let i = l.find("build log is located at")?;
-            quoted(&l[i..]).or_else(|| l[i..].split('\'').nth(1).map(String::from))
-        });
         let mut d = Diagnosis::new(format!("{pkg} failed to build{}", if phase.is_empty() { String::new() } else { format!(" ({phase} phase)") }));
-        if let Some(p) = &log {
+        let class = classify_build(lines);
+        d = d.detail(format!("Looks like: {}", class.name()));
+        if let Some(p) = build_log_path(lines) {
             d = d.detail(format!("Build log: {p}"));
         }
-        let oom = lines.iter().any(|l| {
-            let l = l.to_lowercase();
-            l.contains("killed signal terminated program") || l.contains("internal compiler error: killed") || l.contains("fatal error: killed") || l.contains("out of memory") || l.contains("cannot allocate memory")
-        });
-        let disk = has("No space left on device");
-        if oom {
-            d = d
-                .detail("The compiler was killed: the machine ran out of memory.")
-                .next("Build with fewer jobs, e.g.:  MAKEOPTS=\"-j2\" sudo port install <pkg>   (see `port tune`)");
-        }
-        if disk {
-            d = d.detail("The disk is full.").next("Free space:  sudo port clean --distfiles   (and check PORTAGE_TMPDIR)");
-        }
-        if !oom && !disk {
-            d = d
-                .next("Look at the end of the build log for the first \"error:\" line.")
-                .next(format!("Search the Gentoo bug tracker for it:  https://bugs.gentoo.org/buglist.cgi?quicksearch={}", cp_of(&pkg)));
+        let building = matches!(phase.as_str(), "compile" | "configure" | "install" | "test" | "prepare" | "");
+        let make_jobs_tried = env_has(args, "MAKEOPTS=-j1");
+        match class {
+            BuildFailure::OutOfMemory => {
+                d = d.detail("The compiler was killed: the machine ran out of memory.").next("Fewer parallel jobs need less RAM; `port tune` estimates a safe number from your past builds.");
+                if !make_jobs_tried {
+                    d.retries.push(Retry::Jobs1);
+                }
+            }
+            BuildFailure::DiskFull => {
+                d = d.detail("The disk is full.").next("Free space:  sudo port clean --distfiles   (and check PORTAGE_TMPDIR)");
+            }
+            BuildFailure::ParallelMake => {
+                d = d.detail("Files were used before a parallel job finished writing them (a build-system race).").next("Please report it to bugs.gentoo.org; -j1 usually works around it.");
+                if !make_jobs_tried {
+                    d.retries.push(Retry::Jobs1);
+                }
+            }
+            BuildFailure::FlagsOrLto => {
+                d = d.detail("The compiler rejected your optimisation flags or LTO for this package.");
+                if !cp.is_empty() {
+                    d.retries.push(Retry::SafeFlags(cp.clone()));
+                }
+            }
+            BuildFailure::Other => {
+                d = d
+                    .next("Look at the end of the build log for the first \"error:\" line.")
+                    .next(format!("Search the Gentoo bug tracker for it:  https://bugs.gentoo.org/buglist.cgi?quicksearch={cp}"))
+                    .next("Collect the details for a bug report:  port doctor --report");
+                if building && !make_jobs_tried {
+                    d.retries.push(Retry::Jobs1);
+                }
+            }
         }
         out.push(d);
     } else if has("No space left on device") {
@@ -270,6 +421,44 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
     }
 
     out
+}
+
+/// `cat/pkg:slot` lines Portage prints under a slot conflict.
+pub fn conflict_packages(lines: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let Some(i) = lines.iter().position(|l| l.contains("slot conflict")) else { return v };
+    for l in &lines[i + 1..] {
+        let t = l.trim();
+        if t.contains(' ') || !t.contains('/') || !t.contains(':') || t.starts_with('(') || t.starts_with('!') {
+            continue;
+        }
+        let cp = t.split(':').next().unwrap_or("").to_string();
+        if super::autounmask::parse_atom(&cp).is_some() && !v.contains(&cp) {
+            v.push(cp);
+        }
+    }
+    v
+}
+
+fn env_has(args: &[String], kv: &str) -> bool {
+    args.iter().any(|a| a == kv)
+}
+
+/// Resolution retries (Phase 3): not offered again once the failed command already had them, and
+/// never `--exclude` of a package that was asked for by name.
+fn resolution_retries(d: &mut Diagnosis, args: &[String], conflicted: &[String], has_arg: &dyn Fn(&str) -> bool) {
+    if !has_arg("--complete-graph") {
+        d.retries.push(Retry::CompleteGraph);
+    }
+    if !has_arg("--verbose-conflicts") {
+        d.retries.push(Retry::VerboseConflicts);
+    }
+    let requested = |cp: &str| args.iter().any(|a| !a.starts_with('-') && (a == cp || super::autounmask::parse_atom(a).map_or(false, |x| x.cp == cp)));
+    for cp in conflicted {
+        if !requested(cp) && !args.iter().any(|a| a == &format!("--exclude={cp}")) {
+            d.retries.push(Retry::Exclude(cp.clone()));
+        }
+    }
 }
 
 pub fn render(ds: &[Diagnosis]) -> String {
@@ -324,8 +513,9 @@ mod tests {
     #[test]
     fn slot_conflict_offers_backtrack_once() {
         let out = "!!! Multiple package instances within a single package slot have been pulled\n!!! into the dependency graph, resulting in a slot conflict:\n";
-        assert_eq!(analyze(&l(out), &[])[0].retry, Some(Retry::Backtrack(DEEP_BACKTRACK)));
-        assert_eq!(analyze(&l(out), &["--backtrack=100".into()])[0].retry, None);
+        assert_eq!(analyze(&l(out), &[])[0].retries[0], Retry::Backtrack(DEEP_BACKTRACK));
+        let again = analyze(&l(out), &["--backtrack=100".into(), "--complete-graph".into(), "--verbose-conflicts".into()]);
+        assert!(again[0].retries.is_empty());
     }
 
     #[test]
@@ -334,8 +524,19 @@ mod tests {
         let d = analyze(&l(out), &[]);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].title, "dev-qt/qtwebengine-6.7.2 failed to build (compile phase)");
-        assert!(d[0].detail[0].ends_with("temp/build.log"));
-        assert!(d[0].next[0].contains("MAKEOPTS"));
+        assert_eq!(d[0].detail[0], "Looks like: out of memory");
+        assert!(d[0].detail[1].ends_with("temp/build.log"));
+        assert_eq!(d[0].retries, [Retry::Jobs1]);
+        assert!(analyze(&l(out), &["MAKEOPTS=-j1".into()])[0].retries.is_empty());
+    }
+
+    #[test]
+    fn slot_conflict_offers_exclude_for_packages_not_asked_for() {
+        let out = "!!! Multiple package instances within a single package slot have been pulled\n!!! into the dependency graph, resulting in a slot conflict:\n\ndev-libs/openssl:0\n\n  (dev-libs/openssl-3.0.13:0/3::gentoo, ebuild scheduled for merge) pulled in by\n    (no parents)\n\nmedia-libs/x:0\n";
+        let d = analyze(&l(out), &["--ask".into(), "media-libs/x".into()]);
+        assert!(d[0].retries.contains(&Retry::Exclude("dev-libs/openssl".into())));
+        assert!(!d[0].retries.contains(&Retry::Exclude("media-libs/x".into())));
+        assert_eq!(Retry::Exclude("a/b".into()).args(), ["--exclude=a/b"]);
     }
 
     #[test]

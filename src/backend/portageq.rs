@@ -33,15 +33,22 @@ pub fn envvars(exec: &Executor, names: &[&str]) -> Result<std::collections::Hash
     if !r.outcome.success() {
         return Err(format!("portageq envvar failed (exit {})", r.outcome.code()));
     }
+    Ok(parse_envvars(&r.stdout, names))
+}
+
+/// Parses `portageq envvar -v` output (`NAME="value"` per line); empty `names` keeps every variable.
+pub fn parse_envvars(stdout: &str, names: &[&str]) -> std::collections::HashMap<String, String> {
     let mut m = std::collections::HashMap::new();
-    for l in r.stdout.lines() {
+    for l in stdout.lines() {
         if let Some((k, v)) = l.split_once('=') {
-            if names.contains(&k.trim()) {
-                m.insert(k.trim().to_string(), v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+            let k = k.trim();
+            let ok = !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if ok && (names.is_empty() || names.contains(&k)) {
+                m.insert(k.to_string(), v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
             }
         }
     }
-    Ok(m)
+    m
 }
 
 pub fn eroot() -> String {

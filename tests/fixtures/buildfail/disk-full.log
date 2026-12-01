@@ -1,0 +1,4 @@
+# Synthetic: PORTAGE_TMPDIR full
+/usr/lib/gcc/x86_64-pc-linux-gnu/14/../../../../x86_64-pc-linux-gnu/bin/ld: final link failed: No space left on device
+collect2: error: ld returned 1 exit status
+make: *** [Makefile:90: libfoo.so] Error 1

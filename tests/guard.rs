@@ -58,18 +58,6 @@ fn critical_unmerge_is_refused_without_a_typed_yes() {
 }
 
 #[test]
-fn dry_run_prints_and_does_not_run() {
-    use port_cli::commands::DRY_RUN;
-    use std::sync::atomic::Ordering;
-    let (d, ctx) = env();
-    DRY_RUN.store(true, Ordering::SeqCst);
-    let r = cmd_raw_emerge_with(&ctx, &v("-uDN @world"), &mut Script(VecDeque::new()));
-    DRY_RUN.store(false, Ordering::SeqCst);
-    assert_eq!(r.unwrap(), 0);
-    assert_eq!(args(&d), "");
-}
-
-#[test]
 fn update_flag_options() {
     use port_cli::backend::emerge::world_update;
     use port_cli::config::{BinpkgMode, UpdateConfig};

@@ -163,6 +163,107 @@ pub fn doctor(cfg: &Config, ctx_exec: &crate::runner::executor::Executor, euid: 
     v
 }
 
+/// Replaces the host name, home directories and user names with placeholders.
+pub fn scrub(text: &str, host: &str, users: &[(String, String)]) -> String {
+    let mut t = text.to_string();
+    for (user, home) in users {
+        if home.len() > 1 {
+            t = t.replace(home.as_str(), "/home/USER");
+        }
+        if user.len() > 2 && user != "root" && user != "portage" {
+            t = t.replace(user.as_str(), "USER");
+        }
+    }
+    if host.len() > 2 && host != "localhost" {
+        t = t.replace(host, "HOSTNAME");
+    }
+    t
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").or_else(|_| std::fs::read_to_string("/etc/hostname")).unwrap_or_default().trim().to_string()
+}
+
+/// (user, home) of the invoking user (`$SUDO_USER`/`$USER`) for scrubbing.
+fn invoking_users() -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for var in ["SUDO_USER", "USER", "LOGNAME"] {
+        if let Ok(u) = std::env::var(var) {
+            let home = std::fs::read_to_string("/etc/passwd")
+                .unwrap_or_default()
+                .lines()
+                .find_map(|l| {
+                    let f: Vec<&str> = l.split(':').collect();
+                    (f.len() > 5 && f[0] == u).then(|| f[5].to_string())
+                })
+                .unwrap_or_default();
+            if !v.iter().any(|(x, _): &(String, String)| *x == u) {
+                v.push((u, home));
+            }
+        }
+    }
+    v
+}
+
+fn newest_build_log(tmpdir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for cat in std::fs::read_dir(tmpdir).ok()?.flatten() {
+        for pkg in std::fs::read_dir(cat.path()).into_iter().flatten().flatten() {
+            let p = pkg.path().join("temp/build.log");
+            if let Ok(m) = std::fs::metadata(&p).and_then(|m| m.modified()) {
+                if best.as_ref().map_or(true, |(t, _)| m > *t) {
+                    best = Some((m, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Paste-ready bug report: emerge --info, tool versions and the tail of a build log, scrubbed of
+/// the host name and the invoking user's name and home directory. Read-only.
+pub fn cmd_doctor_report(ctx: &Ctx, log: Option<&std::path::Path>) -> Result<i32> {
+    let run = |prog: &str, args: &[&str]| -> String {
+        let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        match ctx.exec.capture_timeout(prog, &a, std::time::Duration::from_secs(60)) {
+            Ok(c) => format!("{}{}", c.stdout, c.stderr).trim_end().to_string(),
+            Err(e) => format!("({prog} unavailable: {e})"),
+        }
+    };
+    let first = |s: String| s.lines().next().unwrap_or("").to_string();
+    let mut out = String::new();
+    out.push_str("### port bug report\n\n");
+    out.push_str(&format!("- port: {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("- kernel: {}\n", crate::workflow::clean_report::running_kernel()));
+    for (tool, args) in [("emerge", &["--version"][..]), ("eix", &["--version"][..]), ("gcc", &["--version"][..]), ("clang", &["--version"][..]), ("rustc", &["--version"][..]), ("ld", &["--version"][..])] {
+        if ctx.exec.which(tool).is_some() {
+            out.push_str(&format!("- {tool}: {}\n", first(run(tool, args))));
+        }
+    }
+    out.push_str("\n<details><summary>emerge --info</summary>\n\n```\n");
+    out.push_str(&run("emerge", &["--info"]));
+    out.push_str("\n```\n</details>\n");
+    let log = log.map(|p| p.to_path_buf()).or_else(|| newest_build_log(&ctx.cfg.paths.portage_tmpdir));
+    if let Some(p) = log {
+        match std::fs::read_to_string(&p) {
+            Ok(t) => {
+                let v: Vec<&str> = t.lines().collect();
+                let tail = v[v.len().saturating_sub(100)..].iter().map(|l| crate::runner::term::strip_ansi(l)).collect::<Vec<_>>().join("\n");
+                out.push_str(&format!("\n<details><summary>last 100 lines of {}</summary>\n\n```\n{tail}\n```\n</details>\n", p.display()));
+            }
+            Err(e) => out.push_str(&format!("\n(build log {} unreadable: {e})\n", p.display())),
+        }
+    }
+    let text = scrub(&out, &hostname(), &invoking_users());
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({ "report": text }));
+    } else {
+        println!("{text}");
+        eprintln!("Host name, user name and home directory were replaced; check the text before posting it.");
+    }
+    Ok(0)
+}
+
 pub fn cmd_doctor(ctx: &Ctx) -> Result<i32> {
     let f = doctor(&ctx.cfg, &ctx.exec, ctx.euid, "loaded and valid");
     let code = if f.iter().any(|x| x.level == Level::Fail) { 1 } else { 0 };
@@ -513,5 +614,11 @@ mod schema_tests {
         }
         assert!(s["properties"]["ui"]["properties"]["theme"]["enum"].as_array().unwrap().iter().any(|t| t == "gentoo"));
         assert_eq!(s["properties"]["update"]["properties"]["backtrack"]["type"], "integer");
+    }
+
+    #[test]
+    fn report_is_scrubbed() {
+        let t = super::scrub("box1 /home/alice/x alice root portage", "box1", &[("alice".into(), "/home/alice".into())]);
+        assert_eq!(t, "HOSTNAME /home/USER/x USER root portage");
     }
 }

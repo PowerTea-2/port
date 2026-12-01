@@ -3,6 +3,7 @@
 pub mod autounmask;
 pub mod check;
 pub mod clean_report;
+pub mod config_journal;
 pub mod diagnose;
 pub mod cleanup;
 pub mod group;
@@ -112,6 +113,15 @@ impl Workflow {
             for s in &mut self.steps {
                 s.depends_on.retain(|d| !dropped.contains(d));
             }
+        }
+        self
+    }
+
+    /// Sets an environment variable for step `name`'s child process only.
+    pub fn with_env(mut self, name: &str, key: &str, value: &str) -> Self {
+        if let Some(s) = self.steps.iter_mut().find(|s| s.name == name) {
+            s.env.retain(|(k, _)| k != key);
+            s.env.push((key.to_string(), value.to_string()));
         }
         self
     }

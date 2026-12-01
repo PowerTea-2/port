@@ -138,6 +138,11 @@ impl Prompter for Script {
 fn mock_ctx(bin: &std::path::Path, etc: &std::path::Path) -> Ctx {
     let mut cfg = Config::default();
     cfg.paths.etc_dir = etc.to_path_buf();
+    // Never the real vdb or /var/lib/port.
+    let root = etc.parent().unwrap();
+    cfg.paths.vdb = root.join("vdb");
+    cfg.paths.state_dir = Some(root.join("state"));
+    cfg.paths.emerge_log = root.join("emerge.log");
     cfg.output.save_session_logs = false;
     Ctx { cfg, exec: Executor::with_path(bin), euid: 0, no_tui: true }
 }
@@ -261,12 +266,12 @@ fn slot_conflict_offers_a_deeper_backtrack() {
         ),
     );
     let ctx = mock_ctx(&bin, &etc);
-    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["y".to_string()]))).unwrap(), 0);
+    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["1".to_string()]))).unwrap(), 0);
     let log = std::fs::read_to_string(&calls).unwrap();
     assert_eq!(log.lines().count(), 2);
     assert!(log.lines().nth(1).unwrap().contains("--backtrack=100 a/b"), "{log}");
     // declined: one run, failure code kept
     std::fs::remove_file(&calls).unwrap();
-    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["n".to_string()]))).unwrap(), 1);
+    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["".to_string()]))).unwrap(), 1);
     assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
 }

@@ -13,6 +13,7 @@ use crate::runner::logging::{default_session_dir, SessionLog};
 use crate::runner::permissions::{effective_uid, require_root};
 use crate::runner::pty::{run_headless, run_relay};
 use crate::ui::{self, installation, menu::MenuItem, theme::Theme, UiMode};
+use crate::workflow::config_journal::{self, Mode};
 use crate::workflow::{self, autounmask, cleanup, history, install, journal, rebuild, remove, update, verify, CommandStep, RunMode, StepOutcome, StepRunner, Workflow};
 use anyhow::Result;
 use std::io::IsTerminal;
@@ -271,17 +272,73 @@ fn yes(p: &mut dyn Prompter, q: &str) -> Result<bool> {
     Ok(p.ask(q)?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes")))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Journal of every line port writes under /etc/portage.
+pub fn change_journal(ctx: &Ctx) -> std::path::PathBuf {
+    config_journal::path_in(&ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Consent {
-    Applied,
+    /// Written in a marked block and journaled under these numbers.
+    Applied { ids: Vec<u64>, mode: Mode },
+    /// Nothing written: retry with `ACCEPT_KEYWORDS` in emerge's environment (whole transaction).
+    OneShot(String),
     Declined,
     /// Portage asked for nothing that is not already configured.
     Nothing,
 }
 
-/// Shows the config changes Portage asked for (with warnings for risky ones), then applies them
+/// Journals entries just written and tells the user (with the undo command).
+fn record_added(ctx: &Ctx, written: &[(std::path::PathBuf, String)], mode: Mode, p: &mut dyn Prompter) -> Vec<u64> {
+    let path = change_journal(ctx);
+    let pd = portage_dir(ctx);
+    let first = config_journal::next_id(&path);
+    let ts = now_secs();
+    let events: Vec<config_journal::Event> = written
+        .iter()
+        .enumerate()
+        .map(|(i, (file, entry))| config_journal::Event {
+            ts,
+            id: first + i as u64,
+            event: "added".into(),
+            file: file.display().to_string(),
+            entry: entry.clone(),
+            kind: autounmask::Kind::of_path(&pd, file).map(|k| k.name().to_string()).unwrap_or_default(),
+            cp: autounmask::parse_atom(entry.split_whitespace().next().unwrap_or("")).map(|a| a.cp).unwrap_or_default(),
+            mode: Some(mode),
+            ..Default::default()
+        })
+        .collect();
+    if let Err(e) = config_journal::append(&path, &events) {
+        eprintln!("port: WARNING: could not journal the change ({e}); `port autounmask list` still shows the block");
+    }
+    let ids: Vec<u64> = events.iter().map(|e| e.id).collect();
+    for e in &events {
+        p.say(&format!("  + #{} {} ({}) in {}", e.id, e.entry, mode.name(), e.file));
+    }
+    if let (Some(f), Some(l)) = (ids.first(), ids.last()) {
+        let r = if f == l { f.to_string() } else { (*f..=*l).map(|i| i.to_string()).collect::<Vec<_>>().join(" ") };
+        p.say(&format!("  undo:  sudo port autounmask revert {r}"));
+    }
+    ids
+}
+
+fn journal_event(ctx: &Ctx, id: u64, event: &str, f: impl FnOnce(&mut config_journal::Event)) {
+    let mut e = config_journal::Event { ts: now_secs(), id, event: event.into(), ..Default::default() };
+    f(&mut e);
+    if let Err(err) = config_journal::append(&change_journal(ctx), &[e]) {
+        eprintln!("port: WARNING: could not journal: {err}");
+    }
+}
+
+/// Shows the config changes Portage asked for (with warnings for risky ones) and applies them
 /// after confirmation, or directly for routine changes when `[autounmask] auto_apply` is on.
-pub fn offer_changes(ctx: &Ctx, changes: &[autounmask::Change], p: &mut dyn Prompter, question: &str) -> Result<Consent> {
+/// With `during_run`, temporary mode and (keyword-only) one-shot `ACCEPT_KEYWORDS` are offered too.
+pub fn offer_changes(ctx: &Ctx, changes: &[autounmask::Change], p: &mut dyn Prompter, during_run: bool) -> Result<Consent> {
     let plans = autounmask::plan_scoped(&portage_dir(ctx), changes, ctx.cfg.autounmask.keywords);
     if plans.is_empty() {
         return Ok(Consent::Nothing);
@@ -293,76 +350,202 @@ pub fn offer_changes(ctx: &Ctx, changes: &[autounmask::Change], p: &mut dyn Prom
         "\nPortage needs these configuration changes to proceed (nothing has been written yet):\n"
     });
     p.say(&autounmask::render(&plans));
-    p.say("They are added inside a marked block; undo any time with:  sudo port autounmask --revert");
+    p.say("They are added inside a marked block and journaled; undo any time with:  sudo port autounmask revert");
     if dry_run() {
         p.say("Dry run: nothing was written.");
         return Ok(Consent::Declined);
     }
-    if !auto && !yes(p, question)? {
-        return Ok(Consent::Declined);
+    let mut mode = Mode::Persistent;
+    if !auto {
+        let one_shot = autounmask::one_shot_keywords(changes);
+        let answer = if during_run {
+            p.say("\n  y  apply (persistent: stays until you revert it)");
+            p.say("  t  apply temporarily (removed again after this run)");
+            if let Some(k) = &one_shot {
+                p.say(&format!("  o  one-shot: ACCEPT_KEYWORDS=\"{k}\" for this run only, nothing written\n     (applies to the WHOLE transaction, not just these packages)"));
+            }
+            p.say("  n  change nothing");
+            p.ask(if one_shot.is_some() { "Choice [y/t/o/N]: " } else { "Choice [y/t/N]: " })?.unwrap_or_default().trim().to_lowercase()
+        } else {
+            p.ask("Apply these changes? [y/N] ")?.unwrap_or_default().trim().to_lowercase()
+        };
+        match answer.as_str() {
+            "y" | "yes" => {}
+            "t" if during_run => mode = Mode::Temporary,
+            "o" if during_run => {
+                if let Some(k) = one_shot {
+                    return Ok(Consent::OneShot(k));
+                }
+                return Ok(Consent::Declined);
+            }
+            _ => return Ok(Consent::Declined),
+        }
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    autounmask::apply(&plans, now).map_err(|e| anyhow::anyhow!("writing configuration: {e}"))?;
-    Ok(Consent::Applied)
+    let written = autounmask::apply(&plans, now_secs()).map_err(|e| anyhow::anyhow!("writing configuration: {e}"))?;
+    let ids = record_added(ctx, &written, mode, p);
+    Ok(Consent::Applied { ids, mode })
+}
+
+/// After a run: records the build result for entries added during it, then removes temporary
+/// ones. When the package is installed, removing its entry makes the next @world update try to
+/// downgrade it or report a conflict, so that needs a confirmation (declining keeps it).
+fn finish_entries(ctx: &Ctx, added: &[(u64, Mode)], code: i32, p: &mut dyn Prompter) -> Result<()> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    let result = match code {
+        0 => "success",
+        c if c == crate::exitcode::CANCELLED => "cancelled",
+        _ => "failed",
+    };
+    for (id, _) in added {
+        journal_event(ctx, *id, "result", |e| e.result = result.into());
+    }
+    let pd = portage_dir(ctx);
+    let entries = config_journal::load(&change_journal(ctx));
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    for (id, mode) in added {
+        if *mode != Mode::Temporary {
+            continue;
+        }
+        let Some(e) = entries.iter().find(|e| e.id == *id) else { continue };
+        let have = if e.cp.is_empty() { Vec::new() } else { vdb::versions_of(&installed, &e.cp) };
+        if !have.is_empty() && matches!(e.kind.as_str(), "keyword" | "mask") {
+            p.say(&format!(
+                "\nTemporary entry #{} ({}): {} is installed ({}). Removing it makes the next @world update try to downgrade {} or report a conflict.",
+                e.id, e.entry, e.cp, have.join(", "), e.cp
+            ));
+            if !yes(p, "Remove it anyway? [y/N] ")? {
+                journal_event(ctx, e.id, "mode", |x| x.mode = Some(Mode::Persistent));
+                p.say(&format!("  kept #{} as persistent (remove later with: sudo port autounmask revert {})", e.id, e.id));
+                continue;
+            }
+        }
+        let (file, entry) = (e.file.clone(), e.entry.clone());
+        autounmask::remove_entries(&pd, &|f, l| f == file && l == entry, true)?;
+        journal_event(ctx, e.id, "removed", |x| x.reason = "temporary".into());
+        p.say(&format!("  - removed temporary entry #{} {}", e.id, e.entry));
+    }
+    Ok(())
+}
+
+/// The exact command a retry would run (environment overrides first).
+fn command_line(step: &CommandStep) -> String {
+    let env: Vec<String> = step.env.iter().map(|(k, v)| format!("{k}={}", shell_words::quote(v))).collect();
+    let args: Vec<String> = step.arguments.iter().map(|a| shell_words::quote(a).into_owned()).collect();
+    format!("{}{} {}", if env.is_empty() { String::new() } else { format!("{} ", env.join(" ")) }, step.program, args.join(" "))
 }
 
 /// Runs a workflow and, when it fails, reads the output of the run that already failed (no
 /// extra dependency calculation):
-/// - config changes Portage asks for (keyword/USE/licence/mask) are shown, confirmed, applied,
-///   and the workflow resumes at the failed step;
-/// - otherwise the failure is explained in plain words, and safe retries (a deeper
-///   `--backtrack` for slot conflicts) are offered.
+/// - config changes Portage asks for (keyword/USE/licence/mask) are shown and applied after
+///   confirmation (persistent, temporary, or one-shot ACCEPT_KEYWORDS); the run resumes at the
+///   failed step;
+/// - otherwise the failure is explained, and retries are offered one keypress each, always
+///   showing the exact command first: resolution (--backtrack, --complete-graph,
+///   --verbose-conflicts, --exclude) and build recovery (MAKEOPTS=-j1, -O2 without LTO).
 pub fn run_with_autounmask(ctx: &Ctx, build: &dyn Fn() -> Workflow, enabled: bool, p: &mut dyn Prompter) -> Result<WfResult> {
     let mut resume: Option<String> = None;
-    let mut extra: Vec<(String, String)> = Vec::new();
+    let mut extra_args: Vec<(String, String)> = Vec::new();
+    let mut extra_env: Vec<(String, String, String)> = Vec::new();
+    let mut tried: Vec<workflow::diagnose::Retry> = Vec::new();
+    let mut added: Vec<(u64, Mode)> = Vec::new();
     let mut rounds = 0;
-    loop {
+    let assemble = |resume: &Option<String>, args: &[(String, String)], env: &[(String, String, String)]| {
         let mut wf = build();
-        if let Some(s) = &resume {
+        if let Some(s) = resume {
             wf = wf.resume_from(s);
         }
-        for (step, arg) in &extra {
+        for (step, arg) in args {
             wf = wf.with_arg(step, arg);
         }
-        let r = run_workflow_ex(ctx, &wf)?;
-        if r.code == 0 || dry_run() || rounds >= 5 {
-            return Ok(r);
+        for (step, k, v) in env {
+            wf = wf.with_env(step, k, v);
         }
-        let Some(failed) = r.report.first_failed().map(String::from) else { return Ok(r) };
+        wf
+    };
+    let r = loop {
+        let wf = assemble(&resume, &extra_args, &extra_env);
+        let r = run_workflow_ex(ctx, &wf)?;
+        if r.code == 0 || dry_run() || rounds >= 6 {
+            break r;
+        }
+        let Some(failed) = r.report.first_failed().map(String::from) else { break r };
         if enabled && ctx.cfg.behavior.autounmask {
-            match offer_changes(ctx, &autounmask::parse(&r.lines), p, "Apply these changes and retry? [y/N] ")? {
-                Consent::Applied => {
-                    println!("Applied. Retrying '{failed}'...\n");
+            match offer_changes(ctx, &autounmask::parse(&r.lines), p, true)? {
+                Consent::Applied { ids, mode } => {
+                    added.extend(ids.into_iter().map(|i| (i, mode)));
+                    println!("Retrying '{failed}'...\n");
+                    resume = Some(failed);
+                    rounds += 1;
+                    continue;
+                }
+                Consent::OneShot(k) => {
+                    println!("Retrying '{failed}' with ACCEPT_KEYWORDS=\"{k}\" (this run only)...\n");
+                    extra_env.push((failed.clone(), "ACCEPT_KEYWORDS".into(), k));
                     resume = Some(failed);
                     rounds += 1;
                     continue;
                 }
                 Consent::Declined => {
                     println!("Nothing was changed.");
-                    return Ok(r);
+                    break r;
                 }
                 Consent::Nothing => {}
             }
         }
         if !ctx.cfg.install.explain_failures {
-            return Ok(r);
+            break r;
         }
-        let args = wf.steps.iter().find(|s| s.name == failed).map(|s| s.arguments.clone()).unwrap_or_default();
-        let ds = workflow::diagnose::analyze(&r.lines, &args);
+        let step = wf.steps.iter().find(|s| s.name == failed);
+        let mut seen: Vec<String> = step.map(|s| s.arguments.clone()).unwrap_or_default();
+        seen.extend(step.map(|s| s.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>()).unwrap_or_default());
+        let lines = workflow::diagnose::with_build_log(&r.lines, 300);
+        let ds = workflow::diagnose::analyze(&lines, &seen);
         if ds.is_empty() {
-            return Ok(r);
+            break r;
         }
         p.say(&format!("\nWhat went wrong:{}", workflow::diagnose::render(&ds)));
-        if let Some(workflow::diagnose::Retry::Backtrack(n)) = ds.iter().find_map(|d| d.retry.clone()) {
-            if yes(p, &format!("\nRetry '{failed}' with --backtrack={n}? [y/N] "))? {
-                extra.push((failed.clone(), format!("--backtrack={n}")));
-                resume = Some(failed);
-                rounds += 1;
-                continue;
+        let options: Vec<workflow::diagnose::Retry> = ds.iter().flat_map(|d| d.retries.iter().cloned()).filter(|x| !tried.contains(x)).collect();
+        if options.is_empty() {
+            break r;
+        }
+        p.say("\nport can retry (nothing runs until you choose):");
+        for (i, o) in options.iter().enumerate() {
+            let mut a = extra_args.clone();
+            a.extend(o.args().into_iter().map(|x| (failed.clone(), x)));
+            let mut e = extra_env.clone();
+            e.extend(o.env().into_iter().map(|(k, v)| (failed.clone(), k, v)));
+            let preview = assemble(&Some(failed.clone()), &a, &e);
+            p.say(&format!("  {}  {}", i + 1, o.label()));
+            if let workflow::diagnose::Retry::SafeFlags(cp) = o {
+                let (ch, _) = autounmask::safe_flags(cp);
+                p.say(&format!("       writes: {} -> {}  and  env/{}", autounmask::target(&portage_dir(ctx), autounmask::Kind::Env).display(), ch.entry, autounmask::env_file_name(cp)));
+            }
+            if let Some(st) = preview.steps.iter().find(|s| s.name == failed) {
+                p.say(&format!("       runs:   {}", command_line(st)));
             }
         }
-        return Ok(r);
-    }
+        let pick = p.ask(&format!("Choose 1-{} (Enter to stop): ", options.len()))?.unwrap_or_default();
+        let Some(choice) = pick.trim().parse::<usize>().ok().filter(|n| (1..=options.len()).contains(n)).map(|n| options[n - 1].clone()) else {
+            break r;
+        };
+        if let workflow::diagnose::Retry::SafeFlags(cp) = &choice {
+            let (ch, body) = autounmask::safe_flags(cp);
+            let pd = portage_dir(ctx);
+            autounmask::write_env_file(&pd, cp, &body).map_err(|e| anyhow::anyhow!("writing env file: {e}"))?;
+            let plans = autounmask::plan(&pd, &[ch]);
+            let written = autounmask::apply(&plans, now_secs()).map_err(|e| anyhow::anyhow!("writing package.env: {e}"))?;
+            added.extend(record_added(ctx, &written, Mode::Persistent, p).into_iter().map(|i| (i, Mode::Persistent)));
+        }
+        extra_args.extend(choice.args().into_iter().map(|x| (failed.clone(), x)));
+        extra_env.extend(choice.env().into_iter().map(|(k, v)| (failed.clone(), k, v)));
+        tried.push(choice);
+        resume = Some(failed);
+        rounds += 1;
+    };
+    finish_entries(ctx, &added, r.code, p)?;
+    Ok(r)
 }
 
 fn stale_warning(ctx: &Ctx) {
@@ -888,7 +1071,8 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         }
         Some(Command::Config { action: Some(crate::cli::ConfigAction::Check { file }) }) => crate::extras::cmd_config_check(file.as_deref().or(cli.config.as_deref())),
         Some(Command::Stats) => crate::extras::cmd_stats(ctx),
-        Some(Command::Doctor) => crate::extras::cmd_doctor(ctx),
+        Some(Command::Doctor { report: false, .. }) => crate::extras::cmd_doctor(ctx),
+        Some(Command::Doctor { report: true, log }) => crate::extras::cmd_doctor_report(ctx, log.as_deref()),
         Some(Command::Edit { file }) => crate::extras::cmd_edit(ctx, &file),
         Some(Command::Security) => crate::extras::cmd_security(ctx),
         Some(Command::Moo) => crate::extras::cmd_moo(),
@@ -947,92 +1131,210 @@ pub fn ensure_unmasked(ctx: &Ctx, atoms: &[String], p: &mut dyn Prompter) -> Res
             }
             return Ok(true);
         }
-        match offer_changes(ctx, &changes, p, "Apply these changes? [y/N] ")? {
+        match offer_changes(ctx, &changes, p, false)? {
             Consent::Nothing => {
                 p.say("Portage still reports needed changes, but they are already present in your config. Not changing anything.");
                 return Ok(true);
             }
-            Consent::Declined => return Ok(false),
-            Consent::Applied => p.say("Applied. Re-checking..."),
+            Consent::Declined | Consent::OneShot(_) => return Ok(false),
+            Consent::Applied { .. } => p.say("Applied. Re-checking..."),
         }
     }
     Ok(true)
 }
 
 pub fn cmd_autounmask(ctx: &Ctx, a: &AutounmaskArgs, p: &mut dyn Prompter) -> Result<i32> {
-    if !a.list {
-        require_root(ctx.euid, "autounmask", &if a.revert { "autounmask --revert".into() } else if a.tidy { "autounmask --tidy".into() } else { format!("autounmask {}", a.packages.join(" ")) })?;
+    use crate::cli::AutounmaskAction as A;
+    let action = match (&a.action, a.list, a.tidy, a.revert) {
+        (Some(x), ..) => Some(x.clone()),
+        (None, true, _, _) => Some(A::List),
+        (None, _, true, _) => Some(A::Tidy),
+        (None, _, _, true) => Some(A::Revert { targets: Vec::new(), all: true }),
+        _ => None,
+    };
+    let invocation = match &action {
+        Some(A::List) => "autounmask list".to_string(),
+        Some(A::Tidy) => "autounmask tidy".into(),
+        Some(A::Revert { targets, all }) => format!("autounmask revert {}", if *all { "--all".to_string() } else { targets.join(" ") }),
+        None => format!("autounmask {}", a.packages.join(" ")),
+    };
+    if action != Some(A::List) {
+        require_root(ctx.euid, "autounmask", &invocation)?;
     }
     let pd = portage_dir(ctx);
-    if a.list {
-        let found = autounmask::list_entries(&pd);
-        if found.is_empty() {
-            println!("No port autounmask entries under {}.", pd.display());
+    match action {
+        Some(A::List) => autounmask_list(ctx),
+        Some(A::Tidy) => {
+            let roots = autounmask::repo_roots(&pd, &ctx.cfg.paths.repos_dir);
+            let vdb = ctx.cfg.paths.vdb.clone();
+            let stale = |e: &str| autounmask::is_stale(e, &roots, &vdb);
+            let found = autounmask::tidy(&pd, &stale, false)?;
+            if found.is_empty() {
+                println!("Nothing to tidy: every entry port added still matches an available or installed package.");
+                return Ok(0);
+            }
+            println!("Entries port added that no longer match any available or installed version:");
+            for (f, entries) in &found {
+                println!("  {}:", f.display());
+                for e in entries {
+                    println!("    {e}");
+                }
+            }
+            if dry_run() {
+                println!("Dry run: nothing was changed.");
+                return Ok(0);
+            }
+            if !yes(p, "Remove these entries? [y/N] ")? {
+                println!("Nothing was changed.");
+                return Ok(crate::exitcode::CANCELLED);
+            }
+            let removed = autounmask::tidy(&pd, &stale, true)?;
+            journal_removed(ctx, &removed, "tidy");
+            println!("Removed.");
+            Ok(0)
         }
-        for (f, entries) in &found {
+        Some(A::Revert { targets, all }) => autounmask_revert(ctx, &targets, all, p),
+        None => {
+            if a.packages.is_empty() {
+                anyhow::bail!("give packages to check, or use: port autounmask list | revert | tidy");
+            }
+            let atoms = resolve(ctx, &a.packages, false, p)?;
+            Ok(if ensure_unmasked(ctx, &atoms, p)? {
+                println!("No further configuration changes are needed for: {}", atoms.join(" "));
+                0
+            } else {
+                println!("Declined; nothing was changed.");
+                1
+            })
+        }
+    }
+}
+
+/// Marks journal entries whose lines were just removed.
+fn journal_removed(ctx: &Ctx, removed: &[(std::path::PathBuf, Vec<String>)], reason: &str) {
+    let entries = config_journal::load(&change_journal(ctx));
+    for (f, lines) in removed {
+        for l in lines {
+            for e in entries.iter().filter(|e| &e.file == f && &e.entry == l) {
+                journal_event(ctx, e.id, "removed", |x| x.reason = reason.into());
+            }
+            println!("  - removed {l}  ({})", f.display());
+        }
+    }
+}
+
+/// An entry in a port block: file, entry line, journal record (if any).
+type Row = (std::path::PathBuf, String, Option<config_journal::Entry>);
+
+/// Block entries with their journal record (if any), plus journaled entries no longer in a block.
+fn autounmask_rows(ctx: &Ctx) -> (Vec<Row>, Vec<config_journal::Entry>) {
+    let pd = portage_dir(ctx);
+    let journal = config_journal::load(&change_journal(ctx));
+    let mut rows = Vec::new();
+    for (f, entries) in autounmask::list_entries(&pd) {
+        for e in entries {
+            let rec = journal.iter().rev().find(|j| j.file == f && j.entry == e).cloned();
+            rows.push((f.clone(), e, rec));
+        }
+    }
+    let gone: Vec<config_journal::Entry> = journal.into_iter().filter(|j| !rows.iter().any(|(f, e, _)| *f == j.file && *e == j.entry)).collect();
+    (rows, gone)
+}
+
+fn autounmask_list(ctx: &Ctx) -> Result<i32> {
+    use crate::runner::logging::civil_from_epoch;
+    let (rows, gone) = autounmask_rows(ctx);
+    if crate::jsonout::on() {
+        let row = |f: &std::path::Path, e: &str, r: Option<&config_journal::Entry>, present: bool| {
+            serde_json::json!({
+                "id": r.map(|r| r.id),
+                "file": f.display().to_string(),
+                "entry": e,
+                "kind": r.map(|r| r.kind.clone()).or_else(|| autounmask::Kind::of_path(&portage_dir(ctx), f).map(|k| k.name().to_string())),
+                "mode": r.map(|r| r.mode.name()),
+                "created": r.map(|r| r.created),
+                "build_result": r.and_then(|r| r.result.clone()),
+                "present": present,
+            })
+        };
+        let mut v: Vec<serde_json::Value> = rows.iter().map(|(f, e, r)| row(f, e, r.as_ref(), true)).collect();
+        v.extend(gone.iter().map(|j| row(&j.file, &j.entry, Some(j), false)));
+        crate::jsonout::emit(&serde_json::json!({ "entries": v }));
+        return Ok(0);
+    }
+    if rows.is_empty() && gone.is_empty() {
+        println!("No entries added by port under {}.", portage_dir(ctx).display());
+        return Ok(0);
+    }
+    let mut last: Option<&std::path::PathBuf> = None;
+    for (f, e, r) in &rows {
+        if last != Some(f) {
             println!("{}:", f.display());
-            for e in entries {
-                println!("  {e}");
+            last = Some(f);
+        }
+        match r {
+            Some(r) => {
+                let (y, mo, d, h, mi, _) = civil_from_epoch(r.created);
+                println!("  #{:<4} {:<40} {:<10} {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}  build: {}", r.id, e, r.mode.name(), r.result.as_deref().unwrap_or("-"));
+            }
+            None => println!("  {:<5} {:<40} (not journaled: written by an older port)", "-", e),
+        }
+    }
+    if !gone.is_empty() {
+        println!("\nJournaled but no longer in the file (edited by hand?):");
+        print!("{}", config_journal::render(&gone));
+    }
+    println!("\nRemove with:  sudo port autounmask revert <number | entry | category/package>   (or --all)");
+    Ok(0)
+}
+
+fn autounmask_revert(ctx: &Ctx, targets: &[String], all: bool, p: &mut dyn Prompter) -> Result<i32> {
+    let pd = portage_dir(ctx);
+    let (rows, _) = autounmask_rows(ctx);
+    let matches = |t: &str, e: &str, r: &Option<config_journal::Entry>| -> bool {
+        let num = t.trim_start_matches('#');
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return r.as_ref().map_or(false, |r| r.id.to_string() == num);
+        }
+        e == t || autounmask::parse_atom(e.split_whitespace().next().unwrap_or("")).map_or(false, |a| a.cp == t)
+    };
+    let picked: Vec<&Row> =
+        rows.iter().filter(|(_, e, r)| all || targets.iter().any(|t| matches(t, e, r))).collect();
+    if picked.is_empty() {
+        println!("No entry added by port matches {}. See: port autounmask list", if all { "--all".to_string() } else { targets.join(" ") });
+        return Ok(if all { 0 } else { crate::exitcode::PRECONDITION });
+    }
+    println!("Entries to remove:");
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let mut risky = false;
+    for (f, e, r) in &picked {
+        println!("  {}{}  ({})", r.as_ref().map(|r| format!("#{} ", r.id)).unwrap_or_default(), e, f.display());
+        let kind = autounmask::Kind::of_path(&pd, f);
+        if matches!(kind, Some(autounmask::Kind::Keyword) | Some(autounmask::Kind::Mask)) {
+            if let Some(a) = autounmask::parse_atom(e.split_whitespace().next().unwrap_or("")) {
+                let have = vdb::versions_of(&installed, &a.cp);
+                if !have.is_empty() {
+                    risky = true;
+                    println!("      ! {} is installed ({}): the next @world update will try to downgrade it or report a conflict", a.cp, have.join(", "));
+                }
             }
         }
+    }
+    if dry_run() {
+        println!("Dry run: nothing was changed.");
         return Ok(0);
     }
-    if a.tidy {
-        let roots = autounmask::repo_roots(&pd, &ctx.cfg.paths.repos_dir);
-        let vdb = ctx.cfg.paths.vdb.clone();
-        let stale = |e: &str| autounmask::is_stale(e, &roots, &vdb);
-        let found = autounmask::tidy(&pd, &stale, false)?;
-        if found.is_empty() {
-            println!("Nothing to tidy: every entry port added still matches an available or installed package.");
-            return Ok(0);
-        }
-        println!("Entries port added that no longer match any available or installed version:");
-        for (f, entries) in &found {
-            println!("  {}:", f.display());
-            for e in entries {
-                println!("    {e}");
-            }
-        }
-        if dry_run() {
-            println!("Dry run: nothing was changed.");
-            return Ok(0);
-        }
-        if !yes(p, "Remove these entries? [y/N] ")? {
-            println!("Nothing was changed.");
-            return Ok(crate::exitcode::CANCELLED);
-        }
-        autounmask::tidy(&pd, &stale, true)?;
-        println!("Removed.");
-        return Ok(0);
+    if !yes(p, if risky { "Remove them anyway? [y/N] " } else { "Remove them? [y/N] " })? {
+        println!("Nothing was changed.");
+        return Ok(crate::exitcode::CANCELLED);
     }
-    if a.revert {
-        let found = autounmask::find_blocks(&pd);
-        if found.is_empty() {
-            println!("No port autounmask blocks found under {}.", pd.display());
-            return Ok(0);
-        }
-        for (f, n) in &found {
-            println!("  {} ({} block{})", f.display(), n, if *n == 1 { "" } else { "s" });
-        }
-        let yes = p.ask("Remove these blocks? [y/N] ")?.map_or(false, |x| matches!(x.to_lowercase().as_str(), "y" | "yes"));
-        if !yes {
-            return Ok(1);
-        }
-        autounmask::revert(&pd)?;
-        println!("Reverted.");
-        return Ok(0);
+    let sel: Vec<(std::path::PathBuf, String)> = picked.iter().map(|(f, e, _)| (f.clone(), e.clone())).collect();
+    let removed = autounmask::remove_entries(&pd, &|f, l| sel.iter().any(|(sf, se)| sf == f && se == l), true)?;
+    journal_removed(ctx, &removed, "revert");
+    if all {
+        autounmask::revert(&pd)?; // also drops empty or unterminated leftovers
     }
-    if a.packages.is_empty() {
-        anyhow::bail!("give packages to check, or use --list, --tidy or --revert");
-    }
-    let atoms = resolve(ctx, &a.packages, false, p)?;
-    Ok(if ensure_unmasked(ctx, &atoms, p)? {
-        println!("No further configuration changes are needed for: {}", atoms.join(" "));
-        0
-    } else {
-        println!("Declined; nothing was changed.");
-        1
-    })
+    Ok(0)
 }
 
 /// Journal locations: the primary (written) first, then the legacy per-user directory (read only).

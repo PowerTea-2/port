@@ -196,7 +196,7 @@ version without those flags (binaries are kept out through `--ignore-default-opt
 rejected, the error lists each command tried and the next manual check.
 
 ## Machine-readable output and schema
-`--json` works for `check`, `doctor`, `world`, `stats`, `news` and `clean --report`. `port config schema`
+`--json` works for `check`, `doctor` (and `doctor --report`), `world`, `stats`, `news`, `clean --report` and `autounmask list`. `port config schema`
 prints a JSON Schema generated from `contrib/config.example.toml` (a copy is in `contrib/config.schema.json`).
 
 ## Notifications and milestones
@@ -214,9 +214,11 @@ The idle dashboard is covered by a deterministic test: 30 idle seconds cause exa
 and zero redraws (`tests/tui.rs`).
 
 ## Non-goals
-`port` will never: edit `make.conf`, `package.use`, `package.env` or anything in `/etc/portage/`
-automatically (autounmask writes only its marked block, after you confirm; USE/rebuild overrides live
-in the emerge child's environment); talk to the network itself (no curl/git/update checks: all network
+`port` will never: edit `make.conf`, or edit anything in `/etc/portage/` outside its own marked,
+journaled, revertible blocks (autounmask entries and, as an approved change, failed-build recovery
+`package.env` entries with their `env/port-*.conf` files; both only after you confirm, except routine
+autounmask changes with `auto_apply` set by root; one-shot USE/rebuild/`-j1`/`ACCEPT_KEYWORDS` overrides
+live in the emerge child's environment); talk to the network itself (no curl/git/update checks: all network
 activity goes through `emerge`, `eix`, `emlop`, `glsa-check`, `eselect`); implement its own dependency
 resolver, resident daemon, binhost server, config merger or package database.
 
@@ -224,7 +226,7 @@ resolver, resident daemon, binhost server, config merger or package database.
 | Command | Needs root |
 | :--- | :--- |
 | `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild` | yes: `sudo port rebuild nvim` |
-| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config` | no |
+| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report` | no |
 
 Commands that need root fail before spawning `emerge`, with the exact `sudo port ...` line to run.
 
@@ -279,10 +281,16 @@ cleanup is skipped; declined steps are reported as incomplete; distfiles are nev
 `cargo test` uses mock executables only; nothing touches a real package database.
 
 ## Verification status
-Built and tested on a non-Gentoo host with mock `emerge`/`eix`/`emaint`. Not yet run against a real
-Portage. Assumptions to verify there: the attribute names in `eix --xml` `<version>` tags (used for
-repository/keyword/mask status; unknown attributes degrade to "unknown"), the `eix -f -s`
-option spelling, and the exact Portage progress/error lines parsed by the compact screen.
+Run on the author's real Gentoo machine (install, update and the dashboard worked on the first run).
+The parsers have **not** yet been checked against a variety of real output: real fixtures are captured
+with `contrib/capture-fixtures.sh` into `tests/fixtures/real/` and checked by golden tests
+(`tests/real_fixtures.rs`); that directory is still empty. Until it is filled, these are mock-only:
+- `emerge --pretend` shapes: autounmask sections, blockers, slot conflicts, USE changes, REQUIRED_USE
+  (synthetic text in unit tests);
+- failed-build log tails used to classify failures (`tests/fixtures/buildfail/`, synthetic);
+- `eix --xml` attribute names (`tests/common/mod.rs`), the `eix -f -s` option spelling;
+- `portageq envvar -v` output, `emerge --info`;
+- the exact Portage progress/error lines parsed by the compact screen.
 
 ## Masks and autounmask
 Install and update are reactive: `port` reads the output of the run that already failed, so a
@@ -290,32 +298,70 @@ normal install costs no extra dependency calculation.
 
 - emerge runs with `--autounmask=y --autounmask-write=n`: Portage prints what it needs but never
   writes `._cfg` files or asks its own "add these changes?" question, so there is one prompt, from `port`.
-- `port` shows the exact lines and files, flags risky ones (`package.mask` unmasks with the
-  developers' reason, `**` live/unkeyworded ebuilds, licences to accept), asks, appends them in a marked
-  block (`# >>> port autounmask ...`) and **resumes at the step that failed** (an update does not sync again).
+- `port` shows the exact lines and files and flags risky ones (`package.mask` unmasks with the
+  developers' reason, `**` live/unkeyworded ebuilds, licences to accept), then asks:
+
+  | Key | Mode | What happens |
+  | :-- | :--- | :----------- |
+  | `y` | persistent (default) | written in a marked block; stays until you revert it |
+  | `t` | temporary | written, then removed after this run (see below) |
+  | `o` | one-shot | nothing written; the retry runs with `ACCEPT_KEYWORDS="~amd64"` in emerge's environment. Offered only when every change is a `~arch` keyword. It applies to the **whole transaction**, not just the packages listed |
+  | `n` | — | nothing changes |
+
+- The run then **resumes at the step that failed** (an update does not sync again).
+- Every entry is journaled (`config-changes.jsonl` in the state dir: `/var/lib/port` as root): number,
+  file, entry, kind, mode, creation time and the result of the build that needed it. The CLI prints
+  `+ #N entry (mode)` and the undo command for each entry created, and `- removed ...` for each one removed.
+- Temporary entries are removed after the run. If any version of the package is installed, removing a
+  keyword/unmask entry makes the next `@world` update try to downgrade it or report a conflict: port
+  says so and asks; declining keeps the entry as persistent.
 - Entries already granted anywhere in Portage's config (any file under `package.*/`, unversioned
   `cat/pkg ~amd64` covers `=cat/pkg-1.2 ~amd64`) are not written again.
 - `[autounmask] keywords = "package"` writes `cat/pkg ~amd64` instead of `=cat/pkg-1.2 ~amd64`, so the
   next version bump needs no new change (`**` entries always stay versioned).
 - `[autounmask] auto_apply = true` (only from `/etc/port/config.toml`) applies routine changes
-  (`~arch`, USE, licence) without asking; masks and `**` are always confirmed.
+  (`~arch`, USE, licence) as persistent without asking; masks and `**` are always confirmed.
+- Lines outside port's marked blocks are never edited.
 
 ```bash
-port autounmask --list          # everything port has added
-sudo port autounmask --tidy     # drop entries whose version is gone from the tree and not installed
-sudo port autounmask --revert   # remove every block port added
-sudo port autounmask <pkgs>     # check in advance, without installing
+port autounmask list                    # entries with number, mode, date, build result (--json too)
+sudo port autounmask revert 3           # by number; also an exact entry line, or category/package
+sudo port autounmask revert --all       # every block port added (old: --revert)
+sudo port autounmask tidy               # drop entries whose version is gone from the tree and not installed
+sudo port autounmask <pkgs>             # check in advance, without installing (persistent only)
 ```
+Reverting a keyword/unmask entry of an installed package shows the same downgrade warning.
 Disable with `--no-autounmask` or `behavior.autounmask = false`.
 
-## When Portage fails: plain explanations
+## When Portage fails: explanations and retries
 After a failure that autounmask cannot fix, `port` explains Portage's output and names the next step
-(`[install] explain_failures`, default on). Recognised: package not found (search, sync, overlay hint),
-binary-only mode without a binary, every version masked (EAPI too new → update Portage first; profile
-masks), REQUIRED_USE (with a ready `package.use` line), slot conflicts and skipped updates (offers one
-retry of the failed step with `--backtrack=100`), blockers (names the package in the way), circular
-dependencies, fetch failures and fetch restriction, checksum mismatches, build failures (phase, build.log,
-out-of-memory → fewer jobs, disk full). Unrecognised output gets no guess.
+(`[install] explain_failures`, default on). Unrecognised output gets no guess.
+
+**Resolution failures** (slot conflicts, skipped updates, blockers): port offers numbered retries of the
+failed step and prints the exact command for each before anything runs: `--backtrack=100`,
+`--complete-graph`, `--verbose-conflicts` (more detail, rarely a fix by itself) and `--exclude=<cat/pkg>`
+for each package in the conflict that you did not ask for. Each is offered once per run.
+
+**Failed builds**: port reads the tail of the build log and classifies it: parallel-make race, out of
+memory, disk full, compiler flags or LTO, or other. Tier 1 recovery, one keypress each, all reversible:
+- retry once with `MAKEOPTS=-j1` in emerge's environment (race, out of memory, other): nothing is written;
+- `-O2` without LTO for that package only (flags/LTO): `/etc/portage/env/port-<cat>_<pkg>.conf`
+  (appends `-O2 -fno-lto` to C/C++/Fortran flags and `-fno-lto` to LDFLAGS) plus a `package.env` entry in
+  a marked block, journaled; `sudo port autounmask revert <N>` removes both;
+- free-space and RAM hints from the log.
+
+Unknown failures show the log path and suggest `port doctor --report`. Nothing modifies sources or
+applies patches.
+
+Other recognised cases: package not found (search, sync, overlay hint), binary-only mode without a
+binary, every version masked (EAPI too new → update Portage first; profile masks), REQUIRED_USE (with a
+ready `package.use` line), circular dependencies, fetch failures and fetch restriction, checksum mismatches.
+
+## Bug reports
+`port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,
+rustc and ld versions, `emerge --info`, and the last 100 lines of a build log (default: the newest
+`build.log` under `PORTAGE_TMPDIR`). The host name, your user name and home directory are replaced;
+check the text before posting it. Read-only; `--json` wraps the text.
 
 ## Already-installed packages
 `port install` adds `--noreplace` (`[install] noreplace`, default on): a package that is already installed

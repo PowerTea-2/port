@@ -1,0 +1,3 @@
+# Synthetic: ordinary compile error
+src/main.c:40:5: error: implicit declaration of function 'frobnicate' [-Wimplicit-function-declaration]
+make: *** [Makefile:12: main.o] Error 1

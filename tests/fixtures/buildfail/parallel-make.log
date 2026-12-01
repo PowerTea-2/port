@@ -1,0 +1,9 @@
+# Synthetic: shape of a parallel-make race (not captured from a real build)
+x86_64-pc-linux-gnu-gcc -O2 -pipe -c -o src/parser.o src/parser.c
+src/parser.c:12:10: fatal error: gen/tokens.h: No such file or directory
+   12 | #include "gen/tokens.h"
+      |          ^~~~~~~~~~~~~~
+compilation terminated.
+make[1]: *** [Makefile:410: src/parser.o] Error 1
+make[1]: *** Waiting for unfinished jobs....
+make: *** [Makefile:221: all] Error 2

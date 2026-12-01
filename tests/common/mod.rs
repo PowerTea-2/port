@@ -2,10 +2,23 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+/// Writes an executable script. The file is written by a short-lived child process, so this test
+/// process never holds a writable descriptor to it: otherwise a fork in a parallel test thread can
+/// inherit that descriptor and exec of the script fails with ETXTBSY ("Text file busy").
 pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::io::Write;
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\" && mv -f \"$1\" \"$2\"", "sh"])
+        .arg(&tmp)
+        .arg(&p)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "writing {}", p.display());
+    debug_assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0);
     p
 }
 

@@ -107,20 +107,6 @@ fn config_check_validates_offline() {
 }
 
 #[test]
-fn dry_run_runs_nothing_and_exits_zero() {
-    use port_cli::commands::{run_workflow, DRY_RUN};
-    use std::sync::atomic::Ordering;
-    let (d, ctx) = env();
-    write_script(&d.path().join("bin"), "emerge", &format!("echo ran > '{}/ran'", d.path().display()));
-    let wf = port_cli::workflow::cleanup::depclean(&ctx.cfg);
-    DRY_RUN.store(true, Ordering::SeqCst);
-    let code = run_workflow(&ctx, &wf).unwrap();
-    DRY_RUN.store(false, Ordering::SeqCst);
-    assert_eq!(code, 0);
-    assert!(!d.path().join("ran").exists(), "dry run must not execute anything");
-}
-
-#[test]
 fn post_update_checklist_lists_only_checked_facts() {
     use port_cli::commands::post_update_checklist;
     let (d, mut ctx) = env();

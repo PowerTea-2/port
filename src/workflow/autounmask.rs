@@ -14,17 +14,32 @@ pub enum Kind {
     Use,
     License,
     Mask,
+    /// `package.env` entry pointing at an env file port created (failed-build recovery).
+    Env,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Keyword, Kind::Use, Kind::License, Kind::Mask];
+    pub const ALL: [Kind; 5] = [Kind::Keyword, Kind::Use, Kind::License, Kind::Mask, Kind::Env];
     pub fn file(self) -> &'static str {
         match self {
             Kind::Keyword => "package.accept_keywords",
             Kind::Use => "package.use",
             Kind::License => "package.license",
             Kind::Mask => "package.unmask",
+            Kind::Env => "package.env",
         }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Keyword => "keyword",
+            Kind::Use => "use",
+            Kind::License => "license",
+            Kind::Mask => "mask",
+            Kind::Env => "env",
+        }
+    }
+    pub fn of_path(portage_dir: &Path, p: &Path) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| p.starts_with(portage_dir.join(k.file())))
     }
 }
 
@@ -307,6 +322,24 @@ pub fn plan_scoped(portage_dir: &Path, changes: &[Change], scope: KeywordScope) 
     plans
 }
 
+/// When every change is a `~arch` keyword change: the keywords for a one-shot
+/// `ACCEPT_KEYWORDS` in emerge's environment (incremental; applies to the whole transaction).
+pub fn one_shot_keywords(changes: &[Change]) -> Option<String> {
+    let mut kw: Vec<&str> = Vec::new();
+    for c in changes {
+        let toks = split_entry(&c.entry).1;
+        if c.kind != Kind::Keyword || toks.is_empty() || !toks.iter().all(|t| t.starts_with('~') && t.len() > 1) {
+            return None;
+        }
+        for t in toks {
+            if !kw.contains(&t) {
+                kw.push(t);
+            }
+        }
+    }
+    (!kw.is_empty()).then(|| kw.join(" "))
+}
+
 /// Only keyword (`~arch`), USE and license changes: nothing masked by developers, nothing unkeyworded.
 pub fn is_routine(changes: &[Change]) -> bool {
     changes.iter().all(|c| match c.kind {
@@ -316,7 +349,8 @@ pub fn is_routine(changes: &[Change]) -> bool {
     })
 }
 
-pub fn apply(plans: &[Planned], now_secs: u64) -> std::io::Result<()> {
+/// Appends each plan in its own marked block. Returns the entries written (not comments), per file.
+pub fn apply(plans: &[Planned], now_secs: u64) -> std::io::Result<Vec<(PathBuf, String)>> {
     use std::io::Write;
     let (y, mo, d, h, mi, _) = civil_from_epoch(now_secs);
     for p in plans {
@@ -330,7 +364,10 @@ pub fn apply(plans: &[Planned], now_secs: u64) -> std::io::Result<()> {
         }
         writeln!(f, "{END}")?;
     }
-    Ok(())
+    Ok(plans
+        .iter()
+        .flat_map(|p| p.lines.iter().filter(|l| !l.trim_start().starts_with('#')).map(move |l| (p.path.clone(), l.clone())))
+        .collect())
 }
 
 fn strip_blocks(text: &str) -> (String, usize) {
@@ -397,7 +434,70 @@ pub fn revert(portage_dir: &Path) -> std::io::Result<Vec<(PathBuf, usize)>> {
             std::fs::write(p, s)?;
         }
     }
+    cleanup_env_files(portage_dir)?;
     Ok(found)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Failed-build recovery: a package-scoped env file plus a marked package.env entry
+
+pub const ENV_HEADER: &str = "# >>> port recovery env file (created by port; revert with: sudo port autounmask revert";
+
+/// Env file name for `cp` (flat, under /etc/portage/env/).
+pub fn env_file_name(cp: &str) -> String {
+    format!("port-{}.conf", cp.replace('/', "_"))
+}
+
+/// The change and env-file text that build `cp` with -O2 and without LTO (appended, so these win).
+pub fn safe_flags(cp: &str) -> (Change, String) {
+    let name = env_file_name(cp);
+    let body = format!(
+        "{ENV_HEADER} {cp})\n\
+         # Appended to your flags; the last -O and -fno-lto win.\n\
+         CFLAGS=\"${{CFLAGS}} -O2 -fno-lto\"\n\
+         CXXFLAGS=\"${{CXXFLAGS}} -O2 -fno-lto\"\n\
+         FCFLAGS=\"${{FCFLAGS}} -O2 -fno-lto\"\n\
+         FFLAGS=\"${{FFLAGS}} -O2 -fno-lto\"\n\
+         LDFLAGS=\"${{LDFLAGS}} -fno-lto\"\n"
+    );
+    let change = Change {
+        kind: Kind::Env,
+        comments: vec![format!("# port: {cp} failed to build; -O2 without LTO for this package only")],
+        entry: format!("{cp} {name}"),
+    };
+    (change, body)
+}
+
+/// Writes env files that do not exist yet (never overwrites a file port did not create).
+pub fn write_env_file(portage_dir: &Path, cp: &str, body: &str) -> std::io::Result<PathBuf> {
+    let p = portage_dir.join("env").join(env_file_name(cp));
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        if !t.starts_with(ENV_HEADER) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists and was not created by port", p.display())));
+        }
+        return Ok(p);
+    }
+    std::fs::create_dir_all(p.parent().unwrap_or(portage_dir))?;
+    std::fs::write(&p, body)?;
+    Ok(p)
+}
+
+/// Removes env files port created that no package.env entry refers to any more.
+pub fn cleanup_env_files(portage_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let used: Vec<String> = existing_entries(portage_dir, Kind::Env).iter().flat_map(|e| split_entry(e).1.into_iter().map(String::from).collect::<Vec<_>>()).collect();
+    let mut removed = Vec::new();
+    let Ok(rd) = std::fs::read_dir(portage_dir.join("env")) else { return Ok(removed) };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("port-") || used.contains(&name) {
+            continue;
+        }
+        if std::fs::read_to_string(e.path()).map_or(false, |t| t.starts_with(ENV_HEADER)) {
+            std::fs::remove_file(e.path())?;
+            removed.push(e.path());
+        }
+    }
+    Ok(removed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -455,6 +555,13 @@ pub fn is_stale(entry: &str, roots: &[PathBuf], vdb: &Path) -> bool {
 /// empty and files port created that become empty. Returns (file, removed entries); with
 /// `write = false` nothing is changed.
 pub fn tidy(portage_dir: &Path, stale: &dyn Fn(&str) -> bool, write: bool) -> std::io::Result<Vec<(PathBuf, Vec<String>)>> {
+    remove_entries(portage_dir, &|_, e| stale(e), write)
+}
+
+/// Removes the entries (and their comments) inside port-made blocks for which `pick(file, entry)`
+/// is true. Lines outside the blocks are never touched; emptied blocks and emptied files port
+/// created are removed, as are env files nothing refers to any more.
+pub fn remove_entries(portage_dir: &Path, pick: &dyn Fn(&Path, &str) -> bool, write: bool) -> std::io::Result<Vec<(PathBuf, Vec<String>)>> {
     let mut report = Vec::new();
     for (path, _) in find_blocks(portage_dir) {
         let text = std::fs::read_to_string(&path)?;
@@ -483,7 +590,7 @@ pub fn tidy(portage_dir: &Path, stale: &dyn Fn(&str) -> bool, write: bool) -> st
                 block = None;
             } else if l.trim().is_empty() || l.trim_start().starts_with('#') {
                 pending.push(l.to_string());
-            } else if stale(l.trim()) {
+            } else if pick(&path, l.trim()) {
                 removed.push(l.trim().to_string());
                 pending.clear();
             } else {
@@ -513,6 +620,9 @@ pub fn tidy(portage_dir: &Path, stale: &dyn Fn(&str) -> bool, write: bool) -> st
             }
         }
         report.push((path, removed));
+    }
+    if write {
+        cleanup_env_files(portage_dir)?;
     }
     Ok(report)
 }
