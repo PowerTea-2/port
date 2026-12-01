@@ -362,6 +362,20 @@ Other recognised cases: package not found (search, sync, overlay hint), binary-o
 binary, every version masked (EAPI too new → update Portage first; profile masks), REQUIRED_USE (with a
 ready `package.use` line), circular dependencies, fetch failures and fetch restriction, checksum mismatches.
 
+## Quiet eix refresh
+During `port update`, `eix-update` output goes to the session log only. Afterwards port prints the
+database size and, if eix could not read some ebuilds, a summary grouped by repository and reason, e.g.
+
+    eix could not read 6 ebuild(s); they are broken in their repository (not caused by your system or port):
+      wayland-desktop: 6 ebuild(s)
+        cmake: EAPI 7 not supported: gui-desq/util-splash-9999, ...
+        No supported implementation in PYTHON_COMPAT.: gui-wm/newm-0.3a, gui-wm/newm-9999
+      These packages cannot be installed from there as they are. If you do not use that repository:
+        sudo eselect repository disable wayland-desktop
+
+This happens with overlays that ship no metadata cache: eix sources every ebuild, and ebuilds written
+for older eclasses or Python versions fail. With `--no-tui` the raw output is shown as before.
+
 ## Bug reports
 `port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,
 rustc and ld versions, `emerge --info`, and the last 100 lines of a build log (default: the newest

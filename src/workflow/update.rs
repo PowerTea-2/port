@@ -41,7 +41,7 @@ pub fn build(cfg: &Config, opts: &UpdateOptions, tools: &Tools) -> Workflow {
         let (prog, args) = emaint::sync_command(tools.emaint);
         wf.steps.push(CommandStep::new(SYNC, &prog, args).root());
         if cfg.update.eix_update {
-            wf.steps.push(CommandStep::new(EIX, "eix-update", vec![]).root().after(SYNC).optional());
+            wf.steps.push(CommandStep::new(EIX, "eix-update", vec![]).root().after(SYNC).optional().mode(RunMode::Summarized));
         }
     }
     wf.steps.push(

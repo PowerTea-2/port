@@ -197,6 +197,29 @@ impl RealRunner<'_> {
         if let (false, Some(n)) = (compact, &step.note) {
             println!("{n}");
         }
+        if step.mode == RunMode::Summarized && !self.ctx.no_tui {
+            println!("{}... (full output in the session log)", step.name);
+            return match run_headless(&self.ctx.exec, &step.program, &step.arguments, &step.env, self.log.as_mut()) {
+                Ok(r) => {
+                    let summary = summarize_step(&step.program, &r.lines);
+                    for l in &summary {
+                        println!("  {l}");
+                    }
+                    if r.code != 0 && summary.is_empty() {
+                        for l in r.lines.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+                            println!("  | {l}");
+                        }
+                    }
+                    let o = outcome_from(r.code, r.declined);
+                    self.last_lines = r.lines;
+                    o
+                }
+                Err(e) => {
+                    eprintln!("port: {e:#}");
+                    StepOutcome::Failed(127)
+                }
+            };
+        }
         if compact {
             match installation::run_progress(&self.ctx.exec, step, &self.ctx.cfg, &self.theme, self.log.as_mut()) {
                 Ok(r) => {
@@ -226,6 +249,14 @@ impl RealRunner<'_> {
         }
     }
 
+}
+
+/// Short, plain-language summary of a `RunMode::Summarized` step's output.
+fn summarize_step(program: &str, lines: &[String]) -> Vec<String> {
+    match program {
+        "eix-update" => crate::backend::eix::summarize_update(lines),
+        _ => Vec::new(),
+    }
 }
 
 pub fn run_workflow(ctx: &Ctx, wf: &Workflow) -> Result<i32> {

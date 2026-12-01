@@ -25,6 +25,9 @@ pub enum RunMode {
     Plain,
     /// Compact progress interface (falls back to Plain when unavailable).
     Progress,
+    /// Output goes to the session log only; afterwards a short summary is printed (for chatty,
+    /// non-interactive tools such as eix-update). Never used for anything that may prompt.
+    Summarized,
 }
 
 /// Read-only command run before a step; may hide the step when there is nothing to do.

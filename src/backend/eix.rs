@@ -228,6 +228,67 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
     out
 }
 
+/// Summary of `eix-update` output: the database size, and ebuilds eix could not read, grouped by
+/// repository and reason (broken ebuilds in a repository without a metadata cache: eix sources them
+/// and prints Portage's whole error each time).
+pub fn summarize_update(lines: &[String]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    // repo -> reason -> packages
+    let mut broken: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i].trim();
+        if let Some(rest) = l.strip_prefix("* ERROR:").map(str::trim) {
+            if let Some((pkg, _)) = rest.split_once(" failed (") {
+                let (cpv, repo) = pkg.split_once("::").unwrap_or((pkg, "?"));
+                let reason = lines.get(i + 1).map(|r| r.trim().trim_start_matches('*').trim().to_string()).filter(|r| !r.is_empty()).unwrap_or_else(|| "unknown error".into());
+                if !seen.contains(&pkg.to_string()) {
+                    seen.push(pkg.to_string());
+                    broken.entry(repo.to_string()).or_default().entry(reason).or_default().push(cpv.to_string());
+                }
+            }
+        } else if let Some(path) = l.strip_prefix("cannot properly execute ").map(str::trim) {
+            // Fallback when no ERROR block preceded: .../<repo>/<cat>/<pn>/<pf>.ebuild
+            let parts: Vec<&str> = path.trim_end_matches(".ebuild").rsplit('/').collect();
+            if parts.len() >= 4 {
+                let (pf, cat, repo) = (parts[0], parts[2], parts[3]);
+                let key = format!("{cat}/{pf}::{repo}");
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    broken.entry(repo.to_string()).or_default().entry("could not be read".into()).or_default().push(format!("{cat}/{pf}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(db) = lines.iter().rev().find(|l| l.contains("Database contains")) {
+        out.push(format!("eix index refreshed: {}", db.trim().trim_start_matches(|c: char| !c.is_ascii_alphabetic())));
+    }
+    if !broken.is_empty() {
+        let total: usize = broken.values().flat_map(|r| r.values()).map(Vec::len).sum();
+        out.push(format!("eix could not read {total} ebuild(s); they are broken in their repository (not caused by your system or port):"));
+        for (repo, reasons) in &broken {
+            let n: usize = reasons.values().map(Vec::len).sum();
+            out.push(format!("  {repo}: {n} ebuild(s)"));
+            for (why, pkgs) in reasons {
+                let shown: Vec<&str> = pkgs.iter().take(4).map(String::as_str).collect();
+                let more = if pkgs.len() > 4 { format!(", +{} more", pkgs.len() - 4) } else { String::new() };
+                out.push(format!("    {why}: {}{more}", shown.join(", ")));
+            }
+        }
+        let repos: Vec<&String> = broken.keys().filter(|r| r.as_str() != "?" && r.as_str() != "gentoo").collect();
+        if !repos.is_empty() {
+            out.push("  These packages cannot be installed from there as they are. If you do not use that repository:".into());
+            for r in repos {
+                out.push(format!("    sudo eselect repository disable {r}"));
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexState {
     Fresh,
@@ -369,5 +430,19 @@ mod tests {
         assert_eq!(c[0].status(), "available");
         assert_eq!((c[1].status().as_str(), c[1].versions[0].repository.as_str()), ("masked", "guru"));
         assert_eq!(c[2].status(), "no keywords (**)");
+    }
+
+    #[test]
+    fn eix_update_broken_overlay_is_summarised() {
+        let out = "     Reading category  92|189 ( 48): gui-desq...\nMessages for package gui-desq/util-splash-9999::wayland-desktop:\n * ERROR: gui-desq/util-splash-9999::wayland-desktop failed (depend phase):\n *   cmake: EAPI 7 not supported\n *\n * Call stack:\nebuild failed with status 1\ncannot properly execute /var/db/repos/wayland-desktop/gui-desq/util-splash/util-splash-9999.ebuild\n * ERROR: gui-desq/util-splash-0_pre20210227::wayland-desktop failed (depend phase):\n *   cmake: EAPI 7 not supported\n * ERROR: gui-wm/newm-0.3a::wayland-desktop failed (depend phase):\n *   No supported implementation in PYTHON_COMPAT.\ncannot properly execute /var/db/repos/other/x-y/z/z-1.ebuild\n     Reading category 189|189 (100) Finished\nDatabase contains 21997 packages in 189 categories\n";
+        let lines: Vec<String> = out.lines().map(String::from).collect();
+        let s = summarize_update(&lines);
+        assert_eq!(s[0], "eix index refreshed: Database contains 21997 packages in 189 categories");
+        assert!(s[1].contains("could not read 4 ebuild(s)"), "{s:?}");
+        assert!(s.contains(&"  wayland-desktop: 3 ebuild(s)".to_string()), "{s:?}");
+        assert!(s.contains(&"    cmake: EAPI 7 not supported: gui-desq/util-splash-9999, gui-desq/util-splash-0_pre20210227".to_string()), "{s:?}");
+        assert!(s.contains(&"    sudo eselect repository disable wayland-desktop".to_string()));
+        assert!(s.contains(&"    could not be read: x-y/z-1".to_string()), "{s:?}");
+        assert!(summarize_update(&["Database contains 5 packages in 1 categories".to_string()]).len() == 1);
     }
 }
