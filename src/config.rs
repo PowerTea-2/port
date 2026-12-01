@@ -426,6 +426,16 @@ impl Config {
     /// `system`: trusted file (optional). `user`: (path, must_exist), untrusted when `untrusted_user`.
     /// The user file is overlaid section by section on the system file.
     pub fn load_layered(system: Option<&Path>, user: Option<(&Path, bool)>, untrusted_user: bool) -> Result<Config, PortError> {
+        Self::load_layered_checked(system, user, untrusted_user, &check_trusted_file)
+    }
+
+    /// `load_layered` with the system-file trust check supplied (tests run as any user).
+    fn load_layered_checked(
+        system: Option<&Path>,
+        user: Option<(&Path, bool)>,
+        untrusted_user: bool,
+        check_trusted: &dyn Fn(&Path) -> Result<(), PortError>,
+    ) -> Result<Config, PortError> {
         let read = |p: &Path, required: bool| -> Result<Option<String>, PortError> {
             match std::fs::read_to_string(p) {
                 Ok(t) => Ok(Some(t)),
@@ -439,7 +449,7 @@ impl Config {
         let mut merged = toml::Table::new();
         if let Some(sp) = system {
             if let Some(t) = read(sp, false)? {
-                check_trusted_file(sp)?;
+                check_trusted(sp)?;
                 merged = table(sp, &t)?;
                 Self::parse(&t).map_err(|e| PortError::Config(format!("{}: {}", sp.display(), e)))?;
             }
@@ -596,10 +606,25 @@ mod tests {
         let (sys, usr) = (d.path().join("sys.toml"), d.path().join("usr.toml"));
         std::fs::write(&sys, "[paths]\nstate_dir=\"/var/lib/port\"\n[ui]\ntheme=\"mono\"\nanimations=false\n").unwrap();
         std::fs::write(&usr, "[ui]\nanimations=true\n").unwrap();
-        let c = Config::load_layered(Some(&sys), Some((&usr, true)), true).unwrap();
+        // Ownership is checked separately (system_config_must_be_root_owned); here only merging.
+        let c = Config::load_layered_checked(Some(&sys), Some((&usr, true)), true, &|_| Ok(())).unwrap();
         assert_eq!(c.paths.state_dir.as_deref(), Some(Path::new("/var/lib/port")));
         assert_eq!(c.ui.theme, "mono");
         assert!(c.ui.animations);
+    }
+
+    #[test]
+    fn system_config_must_be_root_owned() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let sys = d.path().join("sys.toml");
+        std::fs::write(&sys, "[ui]\ntheme=\"mono\"\n").unwrap();
+        std::fs::set_permissions(&sys, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let root = unsafe { libc::geteuid() } == 0;
+        assert_eq!(Config::load_layered(Some(&sys), None, true).is_ok(), root, "a file owned by uid != 0 is refused");
+        std::fs::set_permissions(&sys, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let e = Config::load_layered(Some(&sys), None, true).unwrap_err().to_string();
+        assert!(e.contains("must be owned by root"), "{e}");
     }
 
     #[test]
