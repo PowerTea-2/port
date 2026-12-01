@@ -186,3 +186,22 @@ fn cli_shapes() {
     assert!(matches!(p(&["fetch", "--world", "--build"]), Command::Fetch { world: true, build: true, .. }));
     assert!(<Cli as clap::Parser>::try_parse_from(["port", "fetch", "--world", "vim"]).is_err());
 }
+
+#[test]
+fn use_for_a_package_that_is_not_installed_combines_defaults_global_use_and_package_use() {
+    let e = Env::new();
+    let xml = e.p("eix.xml");
+    std::fs::write(&xml, r#"<?xml version="1.0"?><eixdump version="16"><category name="app-editors"><package name="vim"><description>V</description><version id="9.2" EAPI="8"><iuse>X acl nls wayland</iuse><iuse default="1">sound</iuse></version></package></category></eixdump>"#).unwrap();
+    e.tool("eix", &format!("/bin/cat '{}'", xml.display()));
+    e.tool("portageq", "echo \"USE='X acl -sound amd64'\"");
+    std::fs::create_dir_all(e.p("etc/portage/package.use")).unwrap();
+    std::fs::write(e.p("etc/portage/package.use/mine"), "app-editors/vim wayland -acl\n").unwrap();
+    let (flags, installed) = maint::flags_of(&e.ctx(), "app-editors/vim").unwrap();
+    assert!(!installed);
+    let w = |n: &str| flags.iter().find(|f| f.name == n).unwrap().would_on;
+    assert_eq!(w("X"), Some(true), "global USE");
+    assert_eq!(w("acl"), Some(false), "package.use beats global USE");
+    assert_eq!(w("wayland"), Some(true), "package.use");
+    assert_eq!(w("sound"), Some(false), "global -sound beats the ebuild default");
+    assert_eq!(w("nls"), Some(false));
+}

@@ -235,7 +235,7 @@ pub fn configured_repos(portage_dir: &Path, repos_dir: &Path) -> Vec<Repo> {
     }
     // The Gentoo tree is configured by Portage's own defaults when repos.conf does not mention it.
     if !out.iter().any(|r| r.name == "gentoo") && repos_dir.join("gentoo").is_dir() {
-        out.insert(0, Repo { name: "gentoo".into(), location: repos_dir.join("gentoo").display().to_string(), sync_type: "(Portage default)".into(), sync_uri: String::new(), installed: 0 });
+        out.insert(0, Repo { name: "gentoo".into(), location: repos_dir.join("gentoo").display().to_string(), sync_type: "default".into(), sync_uri: String::new(), installed: 0 });
     }
     out
 }
@@ -334,6 +334,9 @@ pub struct Flag {
     pub default_on: bool,
     /// Enabled in the installed build (None when not installed).
     pub installed_on: Option<bool>,
+    /// Not installed: what a build would use, from the ebuild default, your global USE and
+    /// package.use (approximate: profile use.force/use.mask and package.use are not applied).
+    pub would_on: Option<bool>,
     /// What /etc/portage/package.use says for this package (`+` / `-`), if anything.
     pub configured: Option<bool>,
     pub description: String,
@@ -399,15 +402,33 @@ pub fn flags_of(ctx: &Ctx, cp: &str) -> Result<(Vec<Flag>, bool)> {
     let local: Vec<(String, String)> = roots.iter().filter_map(|r| std::fs::read_to_string(r.join(cp).join("metadata.xml")).ok()).flat_map(|x| local_flag_descriptions(&x)).collect();
     let global = roots.iter().filter_map(|r| std::fs::read_to_string(r.join("profiles/use.desc")).ok()).collect::<Vec<_>>().join("\n");
     let configured = configured_flags(&portage_dir(ctx), cp);
+    // Global USE (profile + make.conf), only needed when there is no installed build to read.
+    let global_use: Option<Vec<String>> = if on.is_none() {
+        crate::backend::portageq::envvars(&ctx.exec, &["USE"]).ok().and_then(|m| m.get("USE").map(|u| u.split_whitespace().map(String::from).collect()))
+    } else {
+        None
+    };
     let mut flags: Vec<Flag> = iuse
         .iter()
         .map(|f| {
             let name = f.trim_start_matches(['+', '-']).to_string();
             let description = local.iter().find(|(n, _)| *n == name).map(|(_, d)| d.clone()).or_else(|| global_flag_description(&global, &name)).unwrap_or_default();
+            let configured_v = configured.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v);
+            let would_on = global_use.as_ref().map(|g| {
+                let mut v = f.starts_with('+');
+                if g.contains(&name) {
+                    v = true;
+                }
+                if g.iter().any(|x| x.strip_prefix('-') == Some(name.as_str())) {
+                    v = false;
+                }
+                configured_v.unwrap_or(v)
+            });
             Flag {
                 default_on: f.starts_with('+'),
                 installed_on: on.as_ref().map(|u| u.contains(&name)),
-                configured: configured.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v),
+                would_on,
+                configured: configured_v,
                 description,
                 name,
             }
@@ -464,21 +485,28 @@ pub fn cmd_use(ctx: &Ctx, package: &str, changes: &[String], force: bool, p: &mu
             crate::jsonout::emit(&serde_json::json!({ "package": cp, "installed": installed, "flags": flags }));
             return Ok(0);
         }
-        println!("USE flags of {cp}{}:", if installed { " (installed build)" } else { " (newest version; not installed)" });
-        println!("  {:<4} {:<28} {:<8} {}", if installed { "now" } else { "def" }, "flag", "set by you", "description");
+        let approx = !installed && flags.iter().any(|f| f.would_on.is_some());
+        println!(
+            "USE flags of {cp}{}:",
+            if installed { " (as in the installed build)" } else if approx { " (not installed: what a build would use now)" } else { " (not installed: ebuild defaults only)" }
+        );
+        println!("  {:<6} {:<28} {:<8} {}", if installed { "now" } else { "would" }, "flag", "set by you", "description");
         for f in &flags {
-            let state = match f.installed_on {
-                Some(true) => "+",
-                Some(false) => "-",
-                None if f.default_on => "+",
-                None => "-",
+            let state = match (f.installed_on, f.would_on) {
+                (Some(true), _) | (None, Some(true)) => "+",
+                (Some(false), _) | (None, Some(false)) => "-",
+                (None, None) if f.default_on => "+",
+                (None, None) => "-",
             };
             let conf = match f.configured {
                 Some(true) => "+",
                 Some(false) => "-",
                 None => "",
             };
-            println!("  {state:<4} {:<28} {conf:<8} {}", f.name, f.description);
+            println!("  {state:<6} {:<28} {conf:<8} {}", f.name, f.description);
+        }
+        if approx {
+            println!("\n  'would' combines the ebuild defaults, your global USE and package.use; profile-forced or masked flags are not shown. `emerge -pv {cp}` is exact.");
         }
         println!("\nChange: sudo port use {cp} +flag -flag   (written in a marked package.use block; undo with port autounmask revert)");
         return Ok(0);
@@ -537,8 +565,11 @@ pub fn cmd_use(ctx: &Ctx, package: &str, changes: &[String], force: bool, p: &mu
 // cpuflags
 
 /// `CPU_FLAGS_X86: aes avx ...` → ("CPU_FLAGS_X86", ["aes", "avx", ...]).
+/// Newer versions print a ready package.use line: `*/* CPU_FLAGS_X86: aes avx ...`.
 pub fn parse_cpuid2cpuflags(out: &str) -> Option<(String, Vec<String>)> {
     out.lines().find_map(|l| {
+        let l = l.trim();
+        let l = l.strip_prefix("*/*").map(str::trim_start).unwrap_or(l);
         let (name, flags) = l.split_once(':')?;
         let name = name.trim();
         name.starts_with("CPU_FLAGS_").then(|| (name.to_string(), flags.split_whitespace().map(String::from).collect()))
@@ -640,5 +671,8 @@ mod tests {
         assert_eq!(f.len(), 18);
         assert_eq!(parse_cpuid2cpuflags("CPU_FLAGS_ARM: edsp neon thumb vfp vfpv3 v4 v5 v6 v7\n").unwrap().0, "CPU_FLAGS_ARM");
         assert!(parse_cpuid2cpuflags("garbage").is_none());
+        // cpuid2cpuflags 14+ (real output, author's Ryzen 5 5500)
+        let (n, f) = parse_cpuid2cpuflags("*/* CPU_FLAGS_X86: aes avx avx2 bmi1 bmi2 f16c fma3 mmx mmxext pclmul popcnt rdrand sha sse sse2 sse3 sse4_1 sse4_2 sse4a ssse3 vpclmulqdq\n").unwrap();
+        assert_eq!((n.as_str(), f.len(), f[0].as_str()), ("CPU_FLAGS_X86", 21, "aes"));
     }
 }
