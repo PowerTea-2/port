@@ -146,7 +146,7 @@ pub fn doctor(cfg: &Config, ctx_exec: &crate::runner::executor::Executor, euid: 
         }
     }
     v.push(f(Level::Ok, "Config", config_origin.to_string()));
-    let state = cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let state = cfg.paths.state_dir_or_default();
     for (label, dir) in [("History directory", state), ("Session log directory", crate::runner::logging::default_session_dir())] {
         let ok = writable_dir_or_parent(&dir);
         v.push(f(if ok { Level::Ok } else { Level::Warn }, label, format!("{} {}", dir.display(), if ok { "is writable" } else { "is not writable by this user (run with sudo for root-owned locations)" })));
@@ -480,7 +480,7 @@ pub fn render_eta(e: &Eta) -> String {
 pub fn completed_between(log: &str, start: u64, end: u64) -> u64 {
     log.lines()
         .filter_map(|l| l.split_once(':'))
-        .filter(|(ts, rest)| ts.trim().parse::<u64>().map_or(false, |t| t >= start && t <= end) && rest.trim_start().starts_with("::: completed emerge ("))
+        .filter(|(ts, rest)| ts.trim().parse::<u64>().is_ok_and(|t| t >= start && t <= end) && rest.trim_start().starts_with("::: completed emerge ("))
         .count() as u64
 }
 

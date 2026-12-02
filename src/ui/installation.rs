@@ -58,15 +58,11 @@ pub fn stage_for_line(line: &str) -> Option<Stage> {
     let l = line.trim_start_matches(|c: char| c == '>' || c == '*' || c.is_whitespace());
     if l.starts_with("Completed installing") || l.starts_with("Installing (") {
         Some(Stage::Merging)
-    } else if l.starts_with("Install ") || l.starts_with("Installing ") {
+    } else if l.starts_with("Install ") || l.starts_with("Installing ") || l.starts_with("Source compiled") {
         Some(Stage::Installing)
     } else if l.starts_with("Test phase") || l.starts_with("Test ") {
         Some(Stage::Testing)
-    } else if l.starts_with("Source compiled") {
-        Some(Stage::Installing)
-    } else if l.starts_with("Compiling source") {
-        Some(Stage::Compiling)
-    } else if l.starts_with("Source configured") {
+    } else if l.starts_with("Compiling source") || l.starts_with("Source configured") {
         Some(Stage::Compiling)
     } else if l.starts_with("Configuring source") {
         Some(Stage::Configuring)

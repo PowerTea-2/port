@@ -36,7 +36,7 @@ pub fn sanitize(s: &str) -> Option<String> {
             '\x1b' => match it.peek() {
                 Some('[') => {
                     it.next();
-                    while let Some(n) = it.next() {
+                    for n in it.by_ref() {
                         if ('\x40'..='\x7e').contains(&n) {
                             break;
                         }
@@ -44,7 +44,7 @@ pub fn sanitize(s: &str) -> Option<String> {
                 }
                 Some(']') => {
                     it.next();
-                    while let Some(n) = it.next() {
+                    for n in it.by_ref() {
                         if n == '\x07' || n == '\x1b' {
                             break;
                         }

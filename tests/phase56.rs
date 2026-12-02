@@ -4,26 +4,11 @@ mod common;
 use common::*;
 use port_cli::commands::Ctx;
 use port_cli::config::Config;
-use port_cli::resolver::selection::Prompter;
 use port_cli::runner::executor::Executor;
 use port_cli::workflow::config_journal;
 use port_cli::{patches, variants};
-use std::collections::VecDeque;
 use std::path::PathBuf;
 
-struct Script(VecDeque<&'static str>, Vec<String>);
-impl Prompter for Script {
-    fn ask(&mut self, q: &str) -> std::io::Result<Option<String>> {
-        self.1.push(q.into());
-        Ok(self.0.pop_front().map(String::from))
-    }
-    fn say(&mut self, s: &str) {
-        self.1.push(s.into());
-    }
-}
-fn answers(a: &[&'static str]) -> Script {
-    Script(a.iter().copied().collect(), Vec::new())
-}
 
 struct Env {
     _d: tempfile::TempDir,
@@ -62,7 +47,7 @@ impl Env {
         cfg.paths.variants_dir = self.p("variants");
         cfg.paths.portage_tmpdir = self.p("tmp");
         cfg.output.save_session_logs = false;
-        Ctx { cfg, exec: Executor::with_path(&self.p("bin")), euid: 0, no_tui: true }
+        Ctx { cfg, exec: Executor::with_path(self.p("bin")), euid: 0, no_tui: true }
     }
 }
 

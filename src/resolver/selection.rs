@@ -30,6 +30,12 @@ pub trait Prompter {
     fn say(&mut self, text: &str);
 }
 
+/// A yes/no question whose default is no: only `y` or `yes` (any case) count as yes; Enter, end of
+/// input and anything else are no.
+pub fn confirm(p: &mut dyn Prompter, question: &str) -> std::io::Result<bool> {
+    Ok(p.ask(question)?.is_some_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes")))
+}
+
 pub struct StdioPrompter;
 
 impl Prompter for StdioPrompter {

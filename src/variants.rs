@@ -51,7 +51,7 @@ pub fn binpkgs(dir: &Path) -> Vec<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if p.file_name().map_or(false, |n| {
+            } else if p.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
                 n.ends_with(".gpkg.tar") || n.ends_with(".tbz2") || n.ends_with(".xpak")
             }) {
@@ -261,7 +261,7 @@ fn build(ctx: &Ctx, t: &Target, specs: &[Spec], p: &mut dyn Prompter) -> Result<
         metas.push(Variant { name: sp.name.clone(), cpv: t.cpv(), flags: sp.describe.clone(), use_flags: sp.use_flags.clone(), built_at: 0, cflags: get(Var::Cflags), cxxflags: get(Var::Cxxflags) });
         envs.push((sp.name.clone(), env));
     }
-    let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let state = ctx.cfg.paths.state_dir_or_default();
     let hist = crate::backend::emergelog::durations(&ctx.cfg.paths.emerge_log, &state);
     let (cat, pn) = t.cat_pn.split_once('/').unwrap_or(("", &t.cat_pn));
     let size: u64 = vdb::read_var(&vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &t.version), "SIZE").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -421,10 +421,10 @@ pub fn main_program(root: &Path, pn: &str) -> Option<PathBuf> {
     let mut all: Vec<PathBuf> = BIN_DIRS
         .iter()
         .flat_map(|d| std::fs::read_dir(root.join(d)).into_iter().flatten().flatten().map(|e| e.path()))
-        .filter(|p| std::fs::metadata(p).map_or(false, |m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
         .collect();
     all.sort();
-    all.iter().find(|p| p.file_name().map_or(false, |n| n == pn)).cloned().or_else(|| all.first().cloned())
+    all.iter().find(|p| p.file_name().is_some_and(|n| n == pn)).cloned().or_else(|| all.first().cloned())
 }
 
 /// `cmd` with its first word replaced by the variant's own program of that name.
@@ -551,7 +551,7 @@ pub fn measure(ctx: &Ctx, cp: &str, after: &After) -> Result<Vec<Measured>> {
                 let mut runs = after.runs.unwrap_or(20);
                 // a slow program gets fewer runs
                 if let Ok(probe) = time_runs(&argv, &env, 1) {
-                    if probe.wall_ms.first().map_or(false, |w| *w > 500.0) {
+                    if probe.wall_ms.first().is_some_and(|w| *w > 500.0) {
                         runs = runs.min(3);
                     }
                 }

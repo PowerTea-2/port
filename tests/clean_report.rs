@@ -3,22 +3,13 @@ use common::*;
 use port_cli::commands::{cmd_clean, cmd_clean_logs, Ctx};
 use port_cli::cli::CleanArgs;
 use port_cli::config::Config;
-use port_cli::resolver::selection::Prompter;
 use port_cli::runner::executor::Executor;
 use port_cli::workflow::clean_report as cr;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 /// Tests that run a fake `emerge` and tests that check "no emerge is running" must not overlap.
 static EMERGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct Script(VecDeque<String>);
-impl Prompter for Script {
-    fn ask(&mut self, _: &str) -> std::io::Result<Option<String>> {
-        Ok(self.0.pop_front())
-    }
-    fn say(&mut self, _: &str) {}
-}
 
 fn tree(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     fn walk(p: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
@@ -112,10 +103,10 @@ fn logs_listing_precedes_deletion_and_decline_changes_nothing() {
     let _g = EMERGE.lock().unwrap_or_else(|e| e.into_inner());
     let (d, ctx) = env();
     let before = tree(d.path());
-    let r = cmd_clean_logs(&ctx, &mut Script(["n".to_string()].into())).unwrap();
+    let r = cmd_clean_logs(&ctx, &mut answers(&["n"])).unwrap();
     assert_eq!(r, 4);
     assert_eq!(before, tree(d.path()));
-    assert_eq!(cmd_clean_logs(&ctx, &mut Script(["y".to_string()].into())).unwrap(), 0);
+    assert_eq!(cmd_clean_logs(&ctx, &mut answers(&["y"])).unwrap(), 0);
     assert!(!d.path().join("logs/build.log").exists() && !d.path().join("logs/elog/e.log").exists());
     assert!(d.path().join("logs/emerge.log").exists() && d.path().join("logs/emerge-fetch.log").exists(), "emerge logs are never removed");
     assert!(d.path().join("logs/elog").is_dir());
@@ -125,7 +116,7 @@ fn logs_listing_precedes_deletion_and_decline_changes_nothing() {
 fn logs_cleanup_needs_root() {
     let (_d, mut ctx) = env();
     ctx.euid = 1000;
-    assert!(cmd_clean_logs(&ctx, &mut Script(VecDeque::new())).unwrap_err().to_string().contains("sudo port clean --logs"));
+    assert!(cmd_clean_logs(&ctx, &mut answers(&[])).unwrap_err().to_string().contains("sudo port clean --logs"));
 }
 
 #[test]

@@ -21,7 +21,7 @@ pub struct Assessment {
 }
 
 fn long(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name || a.strip_prefix(name).map_or(false, |r| r.starts_with('=')))
+    args.iter().any(|a| a == name || a.strip_prefix(name).is_some_and(|r| r.starts_with('=')))
 }
 
 fn short(args: &[String], c: char) -> bool {
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn bare_depclean_nodeps_and_emptytree_warn() {
-        assert!(assess(&v("--depclean"), true).needs_typed_yes == false, "ask is added, so Portage itself will ask");
+        assert!(!assess(&v("--depclean"), true).needs_typed_yes, "ask is added, so Portage itself will ask");
         assert!(assess(&v("--depclean"), true).warnings.iter().any(|w| w.contains("whole system")));
         assert!(assess(&v("--nodeps vim"), true).needs_typed_yes);
         assert!(assess(&v("-O vim"), true).needs_typed_yes);

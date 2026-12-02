@@ -50,7 +50,7 @@ pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding>
     let mut v = Vec::new();
     // Slow checks run in parallel through the scheduler (all read-only): `emaint --check all`
     // (root only), and news/advisories through the input-keyed cache (nothing runs when unchanged).
-    let state = cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let state = cfg.paths.state_dir_or_default();
     let timeout = std::time::Duration::from_secs(cfg.preflight.timeout_secs);
     enum Slow {
         Emaint(Option<std::io::Result<crate::runner::executor::Captured>>),

@@ -57,7 +57,7 @@ fn term_reaches_whole_group_and_leaves_no_orphans() {
     assert!(s.finished(), "child did not exit after SIGTERM");
     // the grandchild is gone (zombie reaping aside): not running any more
     let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    assert!(state.is_empty() || state.split(") ").nth(1).map_or(false, |r| r.starts_with('Z')), "orphan still running: {state}");
+    assert!(state.is_empty() || state.split(") ").nth(1).is_some_and(|r| r.starts_with('Z')), "orphan still running: {state}");
 }
 
 #[test]

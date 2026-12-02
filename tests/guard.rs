@@ -2,17 +2,8 @@ mod common;
 use common::*;
 use port_cli::commands::{cmd_raw_emerge_with, Ctx};
 use port_cli::config::Config;
-use port_cli::resolver::selection::Prompter;
 use port_cli::runner::executor::Executor;
-use std::collections::VecDeque;
 
-struct Script(VecDeque<String>);
-impl Prompter for Script {
-    fn ask(&mut self, _: &str) -> std::io::Result<Option<String>> {
-        Ok(self.0.pop_front())
-    }
-    fn say(&mut self, _: &str) {}
-}
 
 fn env() -> (tempfile::TempDir, Ctx) {
     let d = tempfile::tempdir().unwrap();
@@ -33,9 +24,9 @@ fn v(s: &str) -> Vec<String> {
 #[test]
 fn mutating_raw_emerge_gets_ask_and_keeps_the_users_arguments() {
     let (d, ctx) = env();
-    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-uDN @world"), &mut Script(VecDeque::new())).unwrap(), 0);
+    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-uDN @world"), &mut answers(&[])).unwrap(), 0);
     assert_eq!(args(&d), "--ask -uDN @world");
-    cmd_raw_emerge_with(&ctx, &v("--info"), &mut Script(VecDeque::new())).unwrap();
+    cmd_raw_emerge_with(&ctx, &v("--info"), &mut answers(&[])).unwrap();
     assert_eq!(args(&d), "--info");
 }
 
@@ -43,17 +34,17 @@ fn mutating_raw_emerge_gets_ask_and_keeps_the_users_arguments() {
 fn auto_ask_can_be_switched_off() {
     let (d, mut ctx) = env();
     ctx.cfg.behavior.auto_ask = false;
-    cmd_raw_emerge_with(&ctx, &v("-uDN @world"), &mut Script(VecDeque::new())).unwrap();
+    cmd_raw_emerge_with(&ctx, &v("-uDN @world"), &mut answers(&[])).unwrap();
     assert_eq!(args(&d), "-uDN @world");
 }
 
 #[test]
 fn critical_unmerge_is_refused_without_a_typed_yes() {
     let (d, ctx) = env();
-    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-C sys-libs/glibc"), &mut Script(["y".to_string()].into())).unwrap(), 4);
+    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-C sys-libs/glibc"), &mut answers(&["y"])).unwrap(), 4);
     assert_eq!(args(&d), "", "emerge must not have run");
-    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-C sys-libs/glibc"), &mut Script(VecDeque::new())).unwrap(), 4, "no answer = no");
-    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-C sys-libs/glibc"), &mut Script(["yes".to_string()].into())).unwrap(), 0);
+    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-C sys-libs/glibc"), &mut answers(&[])).unwrap(), 4, "no answer = no");
+    assert_eq!(cmd_raw_emerge_with(&ctx, &v("-C sys-libs/glibc"), &mut answers(&["yes"])).unwrap(), 0);
     assert!(args(&d).contains("--ask") && args(&d).contains("sys-libs/glibc"));
 }
 

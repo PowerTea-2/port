@@ -109,9 +109,9 @@ pub fn append_with_limit(path: &Path, r: &Record, max_bytes: u64) -> std::io::Re
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let mut line = serde_json::to_string(r).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut line = serde_json::to_string(r).map_err(|e| std::io::Error::other(e.to_string()))?;
     line.push('\n');
-    if std::fs::metadata(path).map_or(false, |m| m.len() >= max_bytes) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
         rotate_if_needed(path, max_bytes)?;
     }
     let _l = Lock::acquire(path, false)?;
@@ -123,7 +123,7 @@ pub fn append_with_limit(path: &Path, r: &Record, max_bytes: u64) -> std::io::Re
 /// is re-checked under the lock so concurrent writers rotate only once.
 fn rotate_if_needed(path: &Path, max_bytes: u64) -> std::io::Result<()> {
     let _l = Lock::acquire(path, true)?;
-    if std::fs::metadata(path).map_or(false, |m| m.len() >= max_bytes) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
         std::fs::rename(path, rotated(path))?;
     }
     Ok(())

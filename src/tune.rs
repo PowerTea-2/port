@@ -219,7 +219,7 @@ pub fn parse_jobs(opts: &str) -> (Option<u32>, Option<f64>) {
         } else if (a == "--jobs" || a == "-j") && i + 1 < t.len() {
             j = t[i + 1].parse().ok();
             i += 1;
-        } else if let Some(v) = a.strip_prefix("--load-average=").or_else(|| a.strip_prefix("-l").filter(|v| !v.is_empty() && v.chars().next().map_or(false, |c| c.is_ascii_digit()))) {
+        } else if let Some(v) = a.strip_prefix("--load-average=").or_else(|| a.strip_prefix("-l").filter(|v| !v.is_empty() && v.chars().next().is_some_and(|c| c.is_ascii_digit()))) {
             l = v.parse().ok();
         } else if (a == "--load-average" || a == "-l") && i + 1 < t.len() {
             l = t[i + 1].parse().ok();
@@ -267,7 +267,7 @@ pub fn append_run(path: &Path, r: &RunRecord) -> std::io::Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let mut line = serde_json::to_string(r).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut line = serde_json::to_string(r).map_err(|e| std::io::Error::other(e.to_string()))?;
     line.push('\n');
     std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
 }
@@ -304,14 +304,14 @@ const HEAVY: [&str; 12] = [
 ];
 
 fn memory_bound(r: &RunRecord) -> bool {
-    let low_ram = r.ram_kb > 0 && r.peaks.min_mem_avail_kb.map_or(false, |m| (m as f64) < 0.10 * r.ram_kb as f64);
-    let swapped = r.peaks.max_swap_used_kb.map_or(false, |s| s > 0);
-    let psi = r.peaks.max_psi_mem.map_or(false, |p| p >= 10.0);
+    let low_ram = r.ram_kb > 0 && r.peaks.min_mem_avail_kb.is_some_and(|m| (m as f64) < 0.10 * r.ram_kb as f64);
+    let swapped = r.peaks.max_swap_used_kb.is_some_and(|s| s > 0);
+    let psi = r.peaks.max_psi_mem.is_some_and(|p| p >= 10.0);
     low_ram || swapped || psi || r.oom_hint
 }
 
 fn cpu_underused(r: &RunRecord) -> bool {
-    let load_low = r.peaks.max_load1.map_or(false, |l| r.cpus > 0 && l < 0.7 * r.cpus as f64);
+    let load_low = r.peaks.max_load1.is_some_and(|l| r.cpus > 0 && l < 0.7 * r.cpus as f64);
     let psi_cpu_low = r.peaks.max_psi_cpu.map_or(true, |p| p < 5.0);
     load_low && psi_cpu_low && !memory_bound(r) && r.peaks.max_psi_io.map_or(true, |p| p < 5.0)
 }
@@ -337,11 +337,11 @@ pub fn advise(runs: &[RunRecord], profile: Profile) -> Advice {
     if let Some(m) = runs.iter().filter_map(|r| r.peaks.min_mem_avail_kb).min() {
         observed.push(format!("min available RAM {:.1} GB", m as f64 / 1024.0 / 1024.0));
     }
-    let swap_runs = runs.iter().filter(|r| r.peaks.max_swap_used_kb.map_or(false, |s| s > 0)).count();
+    let swap_runs = runs.iter().filter(|r| r.peaks.max_swap_used_kb.is_some_and(|s| s > 0)).count();
     if swap_runs > 0 {
         observed.push(format!("swap used in {swap_runs} runs"));
     }
-    if runs.iter().any(|r| r.peaks.max_psi_mem.map_or(false, |p| p >= 10.0)) {
+    if runs.iter().any(|r| r.peaks.max_psi_mem.is_some_and(|p| p >= 10.0)) {
         observed.push("memory pressure high".into());
     }
     if runs.iter().any(|r| r.oom_hint) {
@@ -365,7 +365,7 @@ pub fn advise(runs: &[RunRecord], profile: Profile) -> Advice {
             }
         }
     }
-    if runs.iter().any(|r| r.jobs.map_or(false, |j| j > 1)) {
+    if runs.iter().any(|r| r.jobs.is_some_and(|j| j > 1)) {
         notes.push("with --jobs > 1 builds overlap: telemetry is attributed to the whole run, not to single packages".into());
     }
     Advice::Suggestion(Suggestion {
@@ -443,7 +443,7 @@ mod tests {
         let runs: Vec<_> = (0..14).map(|i| run(0.9, if i < 3 { 500_000 } else { 0 }, 40.0, 11.0)).collect();
         let Advice::Suggestion(s) = advise(&runs, Profile::Balanced) else { panic!() };
         let jobs: u32 = s.makeopts.trim_start_matches("-j").split(' ').next().unwrap().parse().unwrap();
-        assert!(jobs < 12 && jobs <= 10, "{jobs}"); // 16 GiB / 1.5 GiB per job = 10 max
+        assert!(jobs <= 10, "{jobs}"); // 16 GiB / 1.5 GiB per job = 10 max
         assert!(s.reason.contains("memory pressure"));
         assert_eq!(s.confidence, "medium");
         let t = render(&Advice::Suggestion(s));

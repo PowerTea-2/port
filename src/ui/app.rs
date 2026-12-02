@@ -273,11 +273,14 @@ pub struct Tick {
     pub pending: bool,
 }
 
+/// Turns the facts gathered so far into Larry's banner lines.
+pub type BannerFn = Box<dyn Fn(&[crate::preflight::Fact]) -> Vec<String>>;
+
 /// Background preflight results arriving on a channel, plus how to turn them into the banner.
 pub struct Feed {
     pub rx: std::sync::mpsc::Receiver<crate::preflight::Fact>,
     pub expected: usize,
-    pub banner: Box<dyn Fn(&[crate::preflight::Fact]) -> Vec<String>>,
+    pub banner: BannerFn,
 }
 
 /// The dashboard loop. Redraws only after an input or resize; idle = one wakeup per `IDLE_WAKE`

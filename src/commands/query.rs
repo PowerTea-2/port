@@ -59,7 +59,7 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
         resolve(ctx, std::slice::from_ref(&a.package), false, p)?.remove(0)
     };
     let plain = atom.trim_start_matches(|c: char| "=<>~!".contains(c));
-    let plain = plain.split(|c| c == ':' || c == '[').next().unwrap_or(plain);
+    let plain = plain.split([':', '[']).next().unwrap_or(plain);
     let (cat, name) = plain.split_once('/').unwrap_or(("", plain));
     let key = match vdb::split_pf(name) {
         Some((pn, _)) if atom.starts_with(|c: char| "=~<>".contains(c)) => format!("{cat}/{pn}"),
@@ -255,7 +255,7 @@ pub(crate) fn journal_write(ctx: &Ctx, r: &journal::Record) -> std::io::Result<s
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no journal location")))
+    Err(last.unwrap_or_else(|| std::io::Error::other("no journal location")))
 }
 
 pub(crate) fn print_journal(ctx: &Ctx, limit: usize) {
@@ -263,7 +263,7 @@ pub(crate) fn print_journal(ctx: &Ctx, limit: usize) {
     if !recs.is_empty() {
         println!("\n{}", journal::render(&recs, limit));
     }
-    let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let state = ctx.cfg.paths.state_dir_or_default();
     let acts = workflow::actions::load(&workflow::actions::path_in(&state));
     if !acts.is_empty() {
         print!("\n{}", workflow::actions::render(&acts, limit));
@@ -375,7 +375,7 @@ pub fn cmd_world(ctx: &Ctx) -> Result<i32> {
         return Ok(0);
     }
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    writeln!(out, "{:<40} {:<14} {:<8} {}", "atom", "version", "slot", "last built (UTC)")?;
+    writeln!(out, "{:<40} {:<14} {:<8} last built (UTC)", "atom", "version", "slot")?;
     for atom in world {
         if atom.starts_with('@') {
             writeln!(out, "{atom:<40} (package set)")?;
@@ -406,7 +406,7 @@ pub fn resolve_installed_query(installed: &[vdb::InstalledPkg], text: &str) -> R
     if q.cat_pn.contains('/') {
         return Ok(q);
     }
-    let mut hits: Vec<String> = installed.iter().map(|p| p.atom()).filter(|a| a.split_once('/').map_or(false, |(_, n)| n == q.cat_pn)).collect();
+    let mut hits: Vec<String> = installed.iter().map(|p| p.atom()).filter(|a| a.split_once('/').is_some_and(|(_, n)| n == q.cat_pn)).collect();
     hits.sort();
     hits.dedup();
     match hits.len() {

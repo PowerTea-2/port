@@ -1,11 +1,13 @@
 //! Never re-run `emerge --pretend` for an unchanged state (Phase 1.6). The result is stored under a
 //! key made of everything that can change Portage's answer:
+//!
 //! - the exact arguments, and the environment variables Portage reads for resolution;
 //! - the world file and world_sets (what is wanted);
 //! - the installed-package database (what is there);
 //! - every repository (sync stamps, metadata cache, profiles, git state) and repos.conf;
 //! - the whole configuration tree under /etc/portage (make.conf, package.*, profile link);
 //! - the binary package index (for --usepkg / --getbinpkg).
+//!
 //! A file's mtime stands in for its contents; any change gives a new key and a fresh calculation.
 use crate::config::Config;
 use std::collections::hash_map::DefaultHasher;
@@ -108,7 +110,7 @@ pub fn store(state_dir: &Path, key: &str, s: &Stored) {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().extension().map_or(false, |x| x == "txt"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "txt"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     entries.sort();

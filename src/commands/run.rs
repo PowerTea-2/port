@@ -90,10 +90,7 @@ impl StepRunner for RealRunner<'_> {
     }
 
     fn confirm(&mut self, prompt: &str) -> bool {
-        matches!(
-            self.prompter.ask(&format!("{prompt} [y/N] ")),
-            Ok(Some(a)) if matches!(a.to_lowercase().as_str(), "y" | "yes")
-        )
+        crate::resolver::selection::confirm(&mut self.prompter, &format!("{prompt} [y/N] ")).unwrap_or(false)
     }
 
     fn show(&mut self, text: &str) {
@@ -295,7 +292,7 @@ pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
         }
         _ => None,
     };
-    let state_dir = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let state_dir = ctx.cfg.paths.state_dir_or_default();
     if let Some((name, key)) = &pretend {
         if let Some(stored) = workflow::pretend_cache::load(&state_dir, key) {
             for l in &stored.lines {
@@ -341,7 +338,7 @@ pub fn run_workflow_ex(ctx: &Ctx, wf: &Workflow) -> Result<WfResult> {
 }
 
 pub(crate) fn yes(p: &mut dyn Prompter, q: &str) -> Result<bool> {
-    Ok(p.ask(q)?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes")))
+    Ok(crate::resolver::selection::confirm(p, q)?)
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -350,7 +347,7 @@ pub(crate) fn now_secs() -> u64 {
 
 /// Journal of every line port writes under /etc/portage.
 pub fn change_journal(ctx: &Ctx) -> std::path::PathBuf {
-    config_journal::path_in(&ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir))
+    config_journal::path_in(&ctx.cfg.paths.state_dir_or_default())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,13 +628,13 @@ pub fn run_with_autounmask(ctx: &Ctx, build: &dyn Fn() -> Workflow, enabled: boo
 }
 
 pub(crate) fn tuning_path(ctx: &Ctx) -> std::path::PathBuf {
-    let dir = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let dir = ctx.cfg.paths.state_dir_or_default();
     crate::tune::jsonl_path(&dir)
 }
 
 /// Housekeeping after a real run: count merged packages (milestones) and notify after long runs.
 pub(crate) fn after_run(ctx: &Ctx, wf: &Workflow, ok: bool, secs: u64, log_offset: u64) {
-    let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let state = ctx.cfg.paths.state_dir_or_default();
     if ok {
         // only what this run appended: a byte offset, so back-to-back runs never double-count
         let log = crate::backend::emergelog::read_since(&ctx.cfg.paths.emerge_log, log_offset).map(|(t, _)| t).unwrap_or_default();

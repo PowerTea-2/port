@@ -33,7 +33,7 @@ pub fn select_target(ctx: &Ctx, installed: &[vdb::InstalledPkg], query: &str, p:
     }
     let found = rebuild::matching_instances(installed, &q);
     match found.len() {
-        0 => return Err(PortError::Precondition(format!("{} is not installed (port rebuild only works on installed packages)", q.cat_pn)).into()),
+        0 => Err(PortError::Precondition(format!("{} is not installed (port rebuild only works on installed packages)", q.cat_pn)).into()),
         1 => found.into_iter().next().ok_or_else(|| anyhow::anyhow!("internal: lost the match")),
         _ => {
             let labels: Vec<String> = found.iter().map(|t| t.label()).collect();
@@ -206,7 +206,7 @@ pub fn cmd_rebuild_opts(ctx: &Ctx, package: &str, overrides: Vec<rebuild::Overri
     }
     println!("{}", crate::workflow::preview::render(&plan, &buckets));
     {
-        let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+        let state = ctx.cfg.paths.state_dir_or_default();
         let hist = crate::backend::emergelog::durations(&ctx.cfg.paths.emerge_log, &state);
         let names: Vec<String> = buckets.target.iter().chain(buckets.expected.iter()).map(|e| e.cat_pn.clone()).collect();
         println!("{}\n", crate::extras::render_eta(&crate::extras::eta(&hist, &names)));
@@ -216,9 +216,9 @@ pub fn cmd_rebuild_opts(ctx: &Ctx, package: &str, overrides: Vec<rebuild::Overri
         return Ok(0);
     }
     let yes = if buckets.unexpected.is_empty() {
-        p.ask("Rebuild now with these settings? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"))
+        crate::resolver::selection::confirm(p, "Rebuild now with these settings? [y/N] ")?
     } else {
-        p.ask("Unexpected packages are included. Type 'yes' to continue: ")?.map_or(false, |a| a.to_lowercase() == "yes")
+        p.ask("Unexpected packages are included. Type 'yes' to continue: ")?.is_some_and(|a| a.to_lowercase() == "yes")
     };
     if !yes {
         println!("Cancelled; nothing was changed.");

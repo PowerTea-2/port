@@ -3,11 +3,9 @@ use common::*;
 use port_cli::backend::{binpkg, emerge};
 use port_cli::commands::{cmd_install, Ctx};
 use port_cli::config::{BinpkgMode, Config, UpdateConfig};
-use port_cli::resolver::selection::Prompter;
 use port_cli::runner::executor::Executor;
 use port_cli::workflow::update::{self, Tools, UpdateOptions};
 use port_cli::workflow::{install, execute};
-use std::collections::VecDeque;
 
 fn v(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
@@ -127,13 +125,6 @@ fn status_never_assumes_a_binhost() {
     assert!(out.contains("portageq not found"));
 }
 
-struct Script(VecDeque<String>);
-impl Prompter for Script {
-    fn ask(&mut self, _: &str) -> std::io::Result<Option<String>> {
-        Ok(self.0.pop_front())
-    }
-    fn say(&mut self, _: &str) {}
-}
 
 fn mock_ctx(bin: &std::path::Path, etc: &std::path::Path) -> Ctx {
     let mut cfg = Config::default();
@@ -165,7 +156,7 @@ fn autounmask_is_reactive_one_run_per_attempt() {
         ),
     );
     let ctx = mock_ctx(&bin, &etc);
-    let mut p = Script(VecDeque::from(["y".to_string()]));
+    let mut p = answers(&["y"]);
     let code = cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Remote, &mut p).unwrap();
     assert_eq!(code, 0);
     let log = std::fs::read_to_string(&calls).unwrap();
@@ -183,7 +174,7 @@ fn autounmask_declined_changes_nothing() {
     std::fs::create_dir_all(etc.join("portage")).unwrap();
     write_script(&bin, "emerge", "echo 'The following keyword changes are necessary to proceed:'\necho '=a/b-1 ~amd64'\nexit 1");
     let ctx = mock_ctx(&bin, &etc);
-    let mut p = Script(VecDeque::from(["n".to_string()]));
+    let mut p = answers(&["n"]);
     assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut p).unwrap(), 1);
     assert!(!etc.join("portage/package.accept_keywords").exists());
 }
@@ -266,13 +257,13 @@ fn slot_conflict_offers_a_deeper_backtrack() {
         ),
     );
     let ctx = mock_ctx(&bin, &etc);
-    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["1".to_string()]))).unwrap(), 0);
+    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut answers(&["1"])).unwrap(), 0);
     let log = std::fs::read_to_string(&calls).unwrap();
     assert_eq!(log.lines().count(), 2);
     assert!(log.lines().nth(1).unwrap().contains("--backtrack=100 a/b"), "{log}");
     // declined: one run, failure code kept
     std::fs::remove_file(&calls).unwrap();
-    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut Script(VecDeque::from(["".to_string()]))).unwrap(), 1);
+    assert_eq!(cmd_install(&ctx, &v(&["a/b"]), false, false, BinpkgMode::Inherit, &mut answers(&[""])).unwrap(), 1);
     assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
 }
 

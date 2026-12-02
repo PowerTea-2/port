@@ -199,7 +199,7 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
     let mut out: Vec<Diagnosis> = Vec::new();
     let has = |needle: &str| lines.iter().any(|l| l.contains(needle));
     let has_arg = |a: &str| args.iter().any(|x| x == a || x.starts_with(&format!("{a}=")));
-    let backtrack_tried = args.iter().any(|a| a.strip_prefix("--backtrack=").and_then(|n| n.parse::<u32>().ok()).map_or(false, |n| n >= DEEP_BACKTRACK));
+    let backtrack_tried = args.iter().any(|a| a.strip_prefix("--backtrack=").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= DEEP_BACKTRACK));
 
     // Not found at all.
     for l in lines {
@@ -347,14 +347,14 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
 
     // Fetching.
     if let Some(l) = lines.iter().find(|l| l.contains("has fetch restriction turned on")) {
-        let pkg = l.trim().trim_start_matches('!').trim().split_whitespace().next().map(cpv_of).unwrap_or_default();
+        let pkg = l.trim().trim_start_matches('!').split_whitespace().next().map(cpv_of).unwrap_or_default();
         out.push(
             Diagnosis::new(format!("{pkg} must be downloaded by hand (fetch restriction)"))
                 .detail("The licence forbids automatic downloads. Portage printed the URL and file names above.")
                 .next("Download the file(s), move them into your DISTDIR (usually /var/cache/distfiles), and run the same command again."),
         );
     } else if has("Fetch failed for") || has("Couldn't download") {
-        let pkg = lines.iter().find_map(|l| l.split_once("Fetch failed for").map(|(_, r)| cpv_of(r.trim().split_whitespace().next().unwrap_or("")))).unwrap_or_default();
+        let pkg = lines.iter().find_map(|l| l.split_once("Fetch failed for").map(|(_, r)| cpv_of(r.split_whitespace().next().unwrap_or("")))).unwrap_or_default();
         out.push(
             Diagnosis::new(format!("Download failed{}", if pkg.is_empty() { String::new() } else { format!(" for {pkg}") }))
                 .detail("No mirror delivered the source files.")
@@ -455,7 +455,7 @@ fn resolution_retries(d: &mut Diagnosis, args: &[String], conflicted: &[String],
     if !has_arg("--verbose-conflicts") {
         d.retries.push(Retry::VerboseConflicts);
     }
-    let requested = |cp: &str| args.iter().any(|a| !a.starts_with('-') && (a == cp || super::autounmask::parse_atom(a).map_or(false, |x| x.cp == cp)));
+    let requested = |cp: &str| args.iter().any(|a| !a.starts_with('-') && (a == cp || super::autounmask::parse_atom(a).is_some_and(|x| x.cp == cp)));
     for cp in conflicted {
         if !requested(cp) && !args.iter().any(|a| a == &format!("--exclude={cp}")) {
             d.retries.push(Retry::Exclude(cp.clone()));

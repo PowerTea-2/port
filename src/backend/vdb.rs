@@ -22,7 +22,7 @@ pub fn split_pf(pf: &str) -> Option<(String, String)> {
     let mut i = bytes.len();
     while i > 0 {
         i -= 1;
-        if bytes[i] == b'-' && bytes.get(i + 1).map_or(false, |c| c.is_ascii_digit()) {
+        if bytes[i] == b'-' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
             return Some((pf[..i].to_string(), pf[i + 1..].to_string()));
         }
     }
@@ -101,7 +101,7 @@ pub fn instances(vdb: &Path) -> Vec<(String, std::path::PathBuf)> {
         for p in std::fs::read_dir(cat.path()).into_iter().flatten().flatten() {
             let pf = p.file_name().to_string_lossy().into_owned();
             // file_type comes from the directory listing itself: no stat per package
-            if pf.starts_with('.') || pf.starts_with("-MERGING-") || !p.file_type().map_or(false, |t| t.is_dir()) {
+            if pf.starts_with('.') || pf.starts_with("-MERGING-") || !p.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             out.push((format!("{c}/{pf}"), p.path()));
@@ -137,7 +137,7 @@ pub fn owners(vdb: &Path, path: &str) -> Vec<String> {
         .into_iter()
         .filter(|(_, dir)| {
             // cheap pre-filter before splitting lines
-            std::fs::read_to_string(dir.join("CONTENTS")).map_or(false, |t| t.contains(want)) && contents(dir).iter().any(|(_, p)| p == want)
+            std::fs::read_to_string(dir.join("CONTENTS")).is_ok_and(|t| t.contains(want)) && contents(dir).iter().any(|(_, p)| p == want)
         })
         .map(|(cpv, _)| cpv)
         .collect()
@@ -174,7 +174,7 @@ pub fn reverse_deps(vdb: &Path, cp: &str) -> Vec<(String, Vec<&'static str>)> {
             if !t.contains(cp) {
                 continue;
             }
-            if dep_atoms(&t).iter().any(|a| crate::workflow::autounmask::parse_atom(a).map_or(false, |x| x.cp == cp)) {
+            if dep_atoms(&t).iter().any(|a| crate::workflow::autounmask::parse_atom(a).is_some_and(|x| x.cp == cp)) {
                 via.push(v);
             }
         }

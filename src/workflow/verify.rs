@@ -48,7 +48,7 @@ fn add(c: &mut Vec<Check>, ok: bool, label: &str, detail: String) {
 pub fn verify(rec: &Record, installed_versions: &[String], e: &Entry) -> Vec<Check> {
     let mut c = Vec::new();
     add(&mut c, rec.state == "success", "Portage reported success", format!("journal state: {}, exit {}", rec.state, rec.exit));
-    let same = installed_versions.iter().any(|v| *v == rec.installed_version);
+    let same = installed_versions.contains(&rec.installed_version);
     add(&mut c, 
         same && installed_versions.len() == 1,
         "same version still installed (not upgraded)",

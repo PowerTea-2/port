@@ -7,7 +7,7 @@ fn src_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             src_files(&p, out);
-        } else if p.extension().map_or(false, |x| x == "rs") {
+        } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
         }
     }

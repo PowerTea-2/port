@@ -176,7 +176,7 @@ pub(crate) fn run_dashboard(ctx: &Ctx) -> Result<i32> {
     crate::timing::mark("dashboard start");
     // Checks run in the background: the screen appears immediately and fills in as results arrive.
     let mut feed = if ctx.cfg.preflight.enabled && !ctx.no_tui {
-        let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+        let state = ctx.cfg.paths.state_dir_or_default();
         let (rx, expected) = crate::preflight::spawn_all(&ctx.cfg, &ctx.exec, std::time::Duration::from_secs(ctx.cfg.preflight.timeout_secs), state);
         let c = ctx.cfg.clone();
         let (euid, no_tui) = (ctx.euid, ctx.no_tui);
@@ -260,7 +260,7 @@ pub(crate) fn larry_banner_for(cfg: &Config, euid: u32, no_tui: bool, facts: &[c
     }
     let conf_dir = if euid == 0 { std::path::PathBuf::from("/etc/port") } else { Config::default_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default() };
     let custom = std::fs::read_to_string(conf_dir.join("larry.toml")).map(|t| larry::parse_flavor(&t)).unwrap_or_default();
-    let state = cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let state = cfg.paths.state_dir_or_default();
     let recent_path = state.join("larry.recent");
     let recent = larry::load_recent(&recent_path);
     let day = crate::runner::logging::now_secs_pub() / 86_400;

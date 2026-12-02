@@ -194,7 +194,7 @@ pub fn cmd_clean_logs(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
         println!("Dry run: nothing was deleted.");
         return Ok(0);
     }
-    let yes = p.ask("Delete exactly these files? [y/N] ")?.map_or(false, |a| matches!(a.to_lowercase().as_str(), "y" | "yes"));
+    let yes = crate::resolver::selection::confirm(p, "Delete exactly these files? [y/N] ")?;
     if !yes {
         println!("Cancelled; nothing was deleted.");
         return Ok(crate::exitcode::CANCELLED);
@@ -234,7 +234,7 @@ pub fn cmd_raw_emerge_with(ctx: &Ctx, args: &[String], p: &mut dyn Prompter) -> 
         eprintln!("port: WARNING: {w}");
     }
     if a.needs_typed_yes {
-        let ok = p.ask("Type 'yes' to run this anyway: ").ok().flatten().map_or(false, |x| x.trim() == "yes");
+        let ok = p.ask("Type 'yes' to run this anyway: ").ok().flatten().is_some_and(|x| x.trim() == "yes");
         if !ok {
             eprintln!("Cancelled; emerge was not started.");
             return Ok(crate::exitcode::CANCELLED);

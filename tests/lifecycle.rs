@@ -5,26 +5,11 @@ use common::*;
 use port_cli::cli::{AutounmaskAction, AutounmaskArgs};
 use port_cli::commands::{change_journal, cmd_autounmask, cmd_install, Ctx};
 use port_cli::config::{BinpkgMode, Config};
-use port_cli::resolver::selection::Prompter;
 use port_cli::runner::executor::Executor;
 use port_cli::workflow::config_journal::{self, Mode};
 use port_cli::workflow::diagnose::{classify_build, BuildFailure};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-struct Script(VecDeque<&'static str>, Vec<String>);
-impl Prompter for Script {
-    fn ask(&mut self, q: &str) -> std::io::Result<Option<String>> {
-        self.1.push(q.to_string());
-        Ok(self.0.pop_front().map(String::from))
-    }
-    fn say(&mut self, s: &str) {
-        self.1.push(s.to_string());
-    }
-}
-fn answers(a: &[&'static str]) -> Script {
-    Script(a.iter().copied().collect(), Vec::new())
-}
 
 struct Env {
     _d: tempfile::TempDir,
@@ -56,7 +41,7 @@ impl Env {
         cfg.paths.emerge_log = self.p("emerge.log");
         cfg.paths.repos_dir = self.p("repos");
         cfg.output.save_session_logs = false;
-        Ctx { cfg, exec: Executor::with_path(&self.p("bin")), euid: 0, no_tui: true }
+        Ctx { cfg, exec: Executor::with_path(self.p("bin")), euid: 0, no_tui: true }
     }
     fn kw_file(&self) -> PathBuf {
         self.p("etc/portage/package.accept_keywords/port-autounmask")

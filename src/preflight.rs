@@ -206,8 +206,10 @@ pub fn summary_line(facts: &[Fact]) -> String {
 
 /// Cached results for the slow checks (advisories and news start Python: seconds). A cached value
 /// is keyed on what the result depends on, not on its age:
+///
 /// - advisories: the GLSA directory of the repository and the installed-package database;
 /// - news: the news directories of the repositories and the news read/skip state.
+///
 /// When the key still matches, the value is current and no command runs. When it does not, the old
 /// value is shown at once (labelled "as of HH:MM") and refreshed in the background
 /// (stale-while-revalidate).
@@ -223,7 +225,7 @@ fn mtime_ns(p: &std::path::Path) -> u128 {
 /// category directory in the vdb).
 fn tree_mtime(dir: &std::path::Path) -> u128 {
     let own = mtime_ns(dir);
-    std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().map_or(false, |t| t.is_dir())).map(|e| mtime_ns(&e.path())).fold(own, u128::max)
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| mtime_ns(&e.path())).fold(own, u128::max)
 }
 
 /// What the cached result of `t` depends on, as a short string; `None` for uncached tasks.

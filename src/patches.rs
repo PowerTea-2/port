@@ -138,7 +138,7 @@ pub fn cmd_patch_add(ctx: &Ctx, package: &str, file: &Path, this_version: bool, 
     let pd = portage_dir(ctx);
     let dir = contained_patch_dir(&pd, &cp, version.as_deref())?;
     // the same patch already placed?
-    if let Some(existing) = std::fs::read_dir(&dir).into_iter().flatten().flatten().find(|e| std::fs::read_to_string(e.path()).map_or(false, |t| t.ends_with(&text))) {
+    if let Some(existing) = std::fs::read_dir(&dir).into_iter().flatten().flatten().find(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.ends_with(&text))) {
         println!("This patch is already in place: {}", existing.path().display());
         return Ok(0);
     }

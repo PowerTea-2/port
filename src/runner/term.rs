@@ -2,6 +2,8 @@
 //! carriage returns honoured, UTF-8 safe across chunk boundaries).
 use std::collections::VecDeque;
 
+// The states are named after the escape sequences they are inside (ESC, CSI, OSC, ESC within OSC).
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Esc {
     None,

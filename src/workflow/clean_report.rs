@@ -68,7 +68,7 @@ pub fn emerge_active() -> bool {
     let Ok(rd) = std::fs::read_dir("/proc") else { return false };
     rd.flatten().any(|e| {
         e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())
-            && std::fs::read_to_string(e.path().join("comm")).map_or(false, |c| c.trim() == "emerge")
+            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "emerge")
     })
 }
 
@@ -88,7 +88,7 @@ pub fn log_files(log_dir: &Path) -> Vec<PathBuf> {
     for d in [log_dir.to_path_buf(), log_dir.join("elog")] {
         for p in children(&d) {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let regular = std::fs::symlink_metadata(&p).map_or(false, |m| m.is_file());
+            let regular = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file());
             if regular && (name.ends_with(".log") || name.ends_with(".log.gz")) && name != "emerge.log" && name != "emerge-fetch.log" {
                 out.push(p);
             }

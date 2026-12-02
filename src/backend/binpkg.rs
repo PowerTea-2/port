@@ -26,7 +26,7 @@ fn redact_query(tail: &str) -> String {
 pub fn redact_url(u: &str) -> String {
     let Some(i) = u.find("://") else { return u.to_string() };
     let (scheme, rest) = u.split_at(i + 3);
-    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (auth, tail) = rest.split_at(end);
     let auth = match auth.rfind('@') {
         Some(p) => format!("***@{}", &auth[p + 1..]),

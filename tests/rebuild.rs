@@ -2,23 +2,11 @@ mod common;
 use common::*;
 use port_cli::commands::{cmd_rebuild, Ctx};
 use port_cli::config::Config;
-use port_cli::resolver::selection::Prompter;
 use port_cli::runner::executor::Executor;
 use port_cli::workflow::journal;
 use port_cli::workflow::rebuild::{Mode, Override, Var};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-struct Script(VecDeque<String>);
-impl Prompter for Script {
-    fn ask(&mut self, _: &str) -> std::io::Result<Option<String>> {
-        Ok(self.0.pop_front())
-    }
-    fn say(&mut self, _: &str) {}
-}
-fn answers(a: &[&str]) -> Script {
-    Script(a.iter().map(|s| s.to_string()).collect())
-}
 
 struct Env {
     _d: tempfile::TempDir,

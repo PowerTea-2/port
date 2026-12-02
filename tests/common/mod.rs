@@ -48,3 +48,21 @@ pub fn fake_eix(dir: &Path) {
         &format!("echo \"$@\" >> '{}/eix.args'\n/bin/cat '{}'", dir.display(), fx.display()),
     );
 }
+
+/// Scripted answers for prompts; `.1` records every question and message, in order.
+pub struct Script(pub std::collections::VecDeque<String>, pub Vec<String>);
+
+impl port_cli::resolver::selection::Prompter for Script {
+    fn ask(&mut self, q: &str) -> std::io::Result<Option<String>> {
+        self.1.push(q.to_string());
+        Ok(self.0.pop_front())
+    }
+    fn say(&mut self, s: &str) {
+        self.1.push(s.to_string());
+    }
+}
+
+/// `answers(&["y", "2"])`: the next prompts get these replies, then end of input.
+pub fn answers(a: &[&str]) -> Script {
+    Script(a.iter().map(|s| s.to_string()).collect(), Vec::new())
+}

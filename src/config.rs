@@ -257,6 +257,13 @@ pub struct PathsConfig {
     /// Where port keeps its own state (rebuild journal). Default: $XDG_STATE_HOME/port
     pub state_dir: Option<PathBuf>,
 }
+
+impl PathsConfig {
+    /// `state_dir`, or the default: /var/lib/port as root, $XDG_STATE_HOME/port otherwise.
+    pub fn state_dir_or_default(&self) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir)
+    }
+}
 impl Default for PathsConfig {
     fn default() -> Self {
         Self {

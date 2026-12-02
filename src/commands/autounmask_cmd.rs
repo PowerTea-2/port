@@ -204,9 +204,9 @@ pub(crate) fn autounmask_revert(ctx: &Ctx, targets: &[String], all: bool, p: &mu
     let matches = |t: &str, e: &str, r: &Option<config_journal::Entry>| -> bool {
         let num = t.trim_start_matches('#');
         if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-            return r.as_ref().map_or(false, |r| r.id.to_string() == num);
+            return r.as_ref().is_some_and(|r| r.id.to_string() == num);
         }
-        e == t || autounmask::parse_atom(e.split_whitespace().next().unwrap_or("")).map_or(false, |a| a.cp == t)
+        e == t || autounmask::parse_atom(e.split_whitespace().next().unwrap_or("")).is_some_and(|a| a.cp == t)
     };
     let picked: Vec<&Row> =
         rows.iter().filter(|(_, e, r)| all || targets.iter().any(|t| matches(t, e, r))).collect();

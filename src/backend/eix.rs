@@ -219,7 +219,7 @@ pub fn parse_xml(xml: &str) -> Vec<Candidate> {
                     let mut a = parse_attrs(attrs_src);
                     let masked = ["masked", "mask", "masks"]
                         .iter()
-                        .any(|k| a.get(*k).map_or(false, |v| !v.is_empty() && v != "0" && v != "false"));
+                        .any(|k| a.get(*k).is_some_and(|v| !v.is_empty() && v != "0" && v != "false"));
                     c.versions.push(VersionInfo {
                         id: a.remove("id").unwrap_or_default(),
                         repository: a
@@ -333,11 +333,11 @@ pub fn sync_hook_runs_eix(portage_dir: &Path) -> bool {
         std::fs::read_dir(portage_dir.join(d)).into_iter().flatten().flatten().any(|e| {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_lowercase();
-            let exec = std::fs::metadata(&p).map_or(false, |m| {
+            let exec = std::fs::metadata(&p).is_ok_and(|m| {
                 use std::os::unix::fs::PermissionsExt;
                 m.is_file() && m.permissions().mode() & 0o111 != 0
             });
-            exec && (name.contains("eix") || std::fs::read_to_string(&p).map_or(false, |t| t.lines().any(|l| !l.trim_start().starts_with('#') && (l.contains("eix-update") || l.contains("eix-postsync")))))
+            exec && (name.contains("eix") || std::fs::read_to_string(&p).is_ok_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && (l.contains("eix-update") || l.contains("eix-postsync")))))
         })
     })
 }

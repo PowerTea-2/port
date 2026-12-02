@@ -20,7 +20,7 @@ fn arguments_are_never_shell_interpreted() {
     let d = tempfile::tempdir().unwrap();
     write_script(d.path(), "echoarg", "printf '%s' \"$1\"");
     let nasty = "a b; touch /tmp/pwned-by-port $(id) `id`".to_string();
-    let r = Executor::with_path(d.path()).capture("echoarg", &[nasty.clone()]).unwrap();
+    let r = Executor::with_path(d.path()).capture("echoarg", std::slice::from_ref(&nasty)).unwrap();
     assert_eq!(r.stdout, nasty);
     assert!(!std::path::Path::new("/tmp/pwned-by-port").exists());
 }

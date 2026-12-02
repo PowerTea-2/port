@@ -70,7 +70,7 @@ fn looks_like_entry(l: &str) -> bool {
         return false;
     }
     let t = l.trim_start_matches(|c: char| "=<>~!".contains(c));
-    t.split_whitespace().next().map_or(false, |tok| tok.contains('/'))
+    t.split_whitespace().next().is_some_and(|tok| tok.contains('/'))
 }
 
 /// Parses `emerge --pretend` output (ANSI already stripped).
@@ -150,7 +150,7 @@ pub fn is_version(v: &str) -> bool {
         return false;
     }
     parts.all(|suf| {
-        ["alpha", "beta", "pre", "rc", "p"].iter().any(|k| suf.strip_prefix(k).map_or(false, |n| n.chars().all(|c| c.is_ascii_digit())))
+        ["alpha", "beta", "pre", "rc", "p"].iter().any(|k| suf.strip_prefix(k).is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
     })
 }
 
@@ -166,7 +166,7 @@ pub fn split_pv(pv: &str) -> Option<(&str, &str)> {
 pub fn parse_atom(atom: &str) -> Option<Atom> {
     let op_len = atom.find(|c: char| !"=<>~!".contains(c)).unwrap_or(atom.len());
     let (op, rest) = atom.split_at(op_len);
-    let rest = rest.split(|c| c == ':' || c == '[').next().unwrap_or(rest);
+    let rest = rest.split([':', '[']).next().unwrap_or(rest);
     let (cat, pv) = rest.split_once('/')?;
     if cat.is_empty() || pv.is_empty() || op.contains('!') {
         return None;
@@ -219,7 +219,7 @@ impl Change {
                     format!("masked by the Gentoo developers: {}", reason.join(" "))
                 })
             }
-            Kind::Keyword if toks.iter().any(|t| *t == "**") => {
+            Kind::Keyword if toks.contains(&"**") => {
                 Some("has no keywords at all (live/VCS or untested ebuild): it may not build or may change daily".into())
             }
             Kind::License => Some(format!("needs you to accept license(s): {}", toks.join(" "))),
@@ -240,7 +240,7 @@ pub fn config_files(portage_dir: &Path, kind: Kind) -> Vec<PathBuf> {
             let mut v: Vec<PathBuf> = rd
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.file_name().map_or(false, |n| { let n = n.to_string_lossy(); !n.starts_with('.') && !n.ends_with('~') }))
+                .filter(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); !n.starts_with('.') && !n.ends_with('~') }))
                 .collect();
             v.sort();
             for c in v {
@@ -344,7 +344,7 @@ pub fn one_shot_keywords(changes: &[Change]) -> Option<String> {
 pub fn is_routine(changes: &[Change]) -> bool {
     changes.iter().all(|c| match c.kind {
         Kind::Mask => false,
-        Kind::Keyword => !split_entry(&c.entry).1.iter().any(|t| *t == "**"),
+        Kind::Keyword => !split_entry(&c.entry).1.contains(&"**"),
         _ => true,
     })
 }
@@ -388,7 +388,7 @@ fn strip_blocks(text: &str) -> (String, usize) {
         }
         out.push(l);
     }
-    while out.last().map_or(false, |l| l.trim().is_empty()) {
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
     }
     let mut s = out.join("\n");
@@ -428,7 +428,7 @@ pub fn revert(portage_dir: &Path) -> std::io::Result<Vec<(PathBuf, usize)>> {
     let found = find_blocks(portage_dir);
     for (p, _) in &found {
         let (s, _) = strip_blocks(&std::fs::read_to_string(p)?);
-        if s.trim().is_empty() && p.file_name().map_or(false, |n| n == FILE_NAME) {
+        if s.trim().is_empty() && p.file_name().is_some_and(|n| n == FILE_NAME) {
             std::fs::remove_file(p)?;
         } else {
             std::fs::write(p, s)?;
@@ -495,7 +495,7 @@ pub fn cleanup_env_files(portage_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         if !name.starts_with("port-") || used.contains(&name) {
             continue;
         }
-        if std::fs::read_to_string(e.path()).map_or(false, |t| t.starts_with(ENV_HEADER)) {
+        if std::fs::read_to_string(e.path()).is_ok_and(|t| t.starts_with(ENV_HEADER)) {
             std::fs::remove_file(e.path())?;
             removed.push(e.path());
         }
@@ -540,7 +540,7 @@ pub fn is_stale(entry: &str, roots: &[PathBuf], vdb: &Path) -> bool {
     let installed: Vec<String> = std::fs::read_dir(vdb.join(cat))
         .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
-    let installed_pkg = installed.iter().any(|pv| split_pv(pv).map_or(false, |(n, _)| n == name));
+    let installed_pkg = installed.iter().any(|pv| split_pv(pv).is_some_and(|(n, _)| n == name));
     let in_repo = roots.iter().any(|r| r.join(cat).join(name).is_dir());
     if !in_repo && !installed_pkg {
         return true;
@@ -587,7 +587,7 @@ pub fn remove_entries(portage_dir: &Path, pick: &dyn Fn(&Path, &str) -> bool, wr
                     out.push(head.clone());
                     out.append(kept);
                     out.push(l.to_string());
-                } else if out.last().map_or(false, |x| x.trim().is_empty()) {
+                } else if out.last().is_some_and(|x| x.trim().is_empty()) {
                     out.pop();
                 }
                 block = None;
@@ -616,7 +616,7 @@ pub fn remove_entries(portage_dir: &Path, pick: &dyn Fn(&Path, &str) -> bool, wr
             if !s.is_empty() {
                 s.push('\n');
             }
-            if s.trim().is_empty() && path.file_name().map_or(false, |n| n == FILE_NAME) {
+            if s.trim().is_empty() && path.file_name().is_some_and(|n| n == FILE_NAME) {
                 std::fs::remove_file(&path)?;
             } else {
                 std::fs::write(&path, s)?;
@@ -820,7 +820,7 @@ CONFIG_PROTECT). Carefully examine the list of proposed changes,
         assert_eq!(mask.warnings, ["x/y: masked by the Gentoo developers: masked for testing"]);
         assert!(render(&pl).contains("Needs your attention"));
         let live = Change { kind: Kind::Keyword, comments: vec![], entry: "=a/b-9999 **".into() };
-        assert!(!is_routine(&[live.clone()]) && live.warning().unwrap().contains("no keywords"));
+        assert!(!is_routine(std::slice::from_ref(&live)) && live.warning().unwrap().contains("no keywords"));
     }
 
     #[test]

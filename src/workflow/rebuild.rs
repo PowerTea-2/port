@@ -234,7 +234,7 @@ pub fn flag_notes(value: &str) -> Vec<String> {
     if toks.contains(&"-Ofast") || toks.contains(&"-ffast-math") {
         notes.push("-Ofast/-ffast-math break strict floating-point rules; many ebuilds filter them out, and some programs misbehave with them".into());
     }
-    if arches.iter().any(|a| *a == "-march=native") {
+    if arches.contains(&"-march=native") {
         notes.push("-march=native is tuned to THIS CPU: binaries may not run on other machines (matters for binary packages and distcc)".into());
     }
     notes
@@ -370,7 +370,7 @@ fn args_with(t: &Target, quiet_build: bool, policy: &SourcePolicy, pretend: bool
 pub fn failure_summary(lines: &[String], tail: usize) -> (Option<String>, Vec<String>) {
     let mut pkg = None;
     for l in lines {
-        let t = l.trim_start_matches(|c: char| c == ' ' || c == '*' || c == '>').trim();
+        let t = l.trim_start_matches([' ', '*', '>']).trim();
         if let Some(r) = t.strip_prefix("ERROR: ") {
             if let Some(p) = r.split_whitespace().next() {
                 pkg = Some(p.to_string());
@@ -543,7 +543,7 @@ pub fn text_wizard_for(p: &mut dyn crate::resolver::selection::Prompter, tc: &To
         p.say(&format!("  {}: append {}", o.var.name(), o.value));
     }
     let Some(q) = confirm else { return Ok(Some(c)) };
-    let ok = p.ask(q)?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+    let ok = crate::resolver::selection::confirm(p, q)?;
     Ok(ok.then_some(c))
 }
 
@@ -612,8 +612,7 @@ mod tests {
     #[test]
     fn fallback_variant_omits_the_explicit_flags_and_disables_buildpkg_via_env() {
         let t = Target { cat_pn: "a/b".into(), version: "1".into(), slot: "0".into(), repo: "gentoo".into() };
-        let mut p = SourcePolicy::default();
-        p.omit_source_flags = true;
+        let p = SourcePolicy { omit_source_flags: true, ..Default::default() };
         let a = emerge_args(&t, false, &p);
         for f in SOURCE_ONLY_FLAGS.iter().chain([BUILDPKG_OFF].iter()) {
             assert!(!a.contains(&f.to_string()), "{f}");

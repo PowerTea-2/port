@@ -13,7 +13,7 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 fn state_dir(ctx: &Ctx) -> PathBuf {
-    ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir)
+    ctx.cfg.paths.state_dir_or_default()
 }
 
 /// One line in the action journal (best effort: a read-only state dir never fails the command).
@@ -466,7 +466,7 @@ pub fn configured_flags(portage_dir: &Path, cp: &str) -> Vec<(String, bool)> {
     for e in autounmask::existing_entries(portage_dir, autounmask::Kind::Use) {
         let mut it = e.split_whitespace();
         let Some(atom) = it.next() else { continue };
-        let matches = atom == cp || atom == "*/*" || autounmask::parse_atom(atom).map_or(false, |a| a.cp == cp);
+        let matches = atom == cp || atom == "*/*" || autounmask::parse_atom(atom).is_some_and(|a| a.cp == cp);
         if matches {
             for t in it.filter(|t| !t.ends_with(':')) {
                 let (name, on) = match t.strip_prefix('-') {
@@ -511,7 +511,7 @@ pub fn cmd_use(ctx: &Ctx, package: &str, changes: &[String], force: bool, p: &mu
             "USE flags of {cp}{}:",
             if installed { " (as in the installed build)" } else if approx { " (not installed: what a build would use now)" } else { " (not installed: ebuild defaults only)" }
         );
-        println!("  {:<6} {:<28} {:<8} {}", if installed { "now" } else { "would" }, "flag", "set by you", "description");
+        println!("  {:<6} {:<28} {:<8} description", if installed { "now" } else { "would" }, "flag", "set by you");
         use std::io::Write;
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
         for f in &flags {
@@ -558,7 +558,7 @@ pub fn cmd_use(ctx: &Ctx, package: &str, changes: &[String], force: bool, p: &mu
     // A user line in a file read after port's block would override it; say so.
     for (n, on) in &wanted {
         if let Some(f) = flags.iter().find(|f| f.name == *n) {
-            if f.configured.map_or(false, |c| c != *on) {
+            if f.configured.is_some_and(|c| c != *on) {
                 println!("  ! {n}: package.use already sets the opposite for {cp}; the line read last wins (files in package.use/ are read in name order).");
             }
         }

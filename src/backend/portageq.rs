@@ -145,7 +145,7 @@ pub fn probe(exec: &Executor) -> Toolchain {
         }
         _ => Compiler::Unknown,
     };
-    let accepts = |flag: &str| run(&[flag, "-E", "-x", "c", "/dev/null", "-o", "/dev/null"]).map_or(false, |r| r.outcome.success());
+    let accepts = |flag: &str| run(&[flag, "-E", "-x", "c", "/dev/null", "-o", "/dev/null"]).is_ok_and(|r| r.outcome.success());
     let march_native = compiler != Compiler::Unknown && accepts("-march=native");
     let mcpu_native = compiler != Compiler::Unknown && !march_native && accepts("-mcpu=native");
     Toolchain { compiler, march_native, mcpu_native }
