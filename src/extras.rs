@@ -50,8 +50,13 @@ pub fn parse_stats(log: &str) -> Stats {
     s
 }
 
+/// `45s`, `3m 05s`, `2h 07m`.
 pub fn hms(secs: u64) -> String {
-    format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {:02}s", secs / 60, secs % 60),
+        _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+    }
 }
 
 pub fn cmd_stats(ctx: &Ctx) -> Result<i32> {

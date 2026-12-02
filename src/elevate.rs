@@ -30,6 +30,9 @@ impl MenuItem {
             MenuItem::History => "history",
             MenuItem::Maintenance => "maintenance",
             MenuItem::RawEmerge => "raw-emerge",
+            MenuItem::UseFlags => "use",
+            MenuItem::Variants => "variant",
+            MenuItem::Overlays => "overlay",
             MenuItem::Exit => "exit",
         }
     }

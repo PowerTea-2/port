@@ -1174,28 +1174,130 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
         }
         MenuItem::History => cmd_history(ctx, &HistoryArgs { limit: 20, native: false }),
         MenuItem::Maintenance => {
-            p.say("System maintenance:\n  1. Dependency cleanup\n  2. Preserved library rebuild\n  3. Clean distfiles\n  4. Health checks\n  5. Sync repositories\n  6. Rebuild an installed package (choose compiler flags)");
-            let sel = p.ask("Select (e.g. 1 or 1,4): ")?.unwrap_or_default();
-            let ix = crate::resolver::selection::parse_selection(&sel, 6, false)?;
+            const TOOLS: [&str; 16] = [
+                "Dependency cleanup",
+                "Preserved library rebuild",
+                "Clean distfiles",
+                "Health checks",
+                "Sync repositories",
+                "Rebuild an installed package (choose compiler flags)",
+                "Resume an interrupted emerge",
+                "Fetch sources first (optionally build offline)",
+                "Clean old binary packages",
+                "Clean build logs",
+                "CPU flags for this machine",
+                "Patches (list, add, remove)",
+                "Autounmask entries (list, revert, tidy)",
+                "Unread news",
+                "Bug report (paste-ready)",
+                "Doctor (environment check)",
+            ];
+            p.say("System maintenance:");
+            for (i, t) in TOOLS.iter().enumerate() {
+                p.say(&format!("  {:>2}. {t}", i + 1));
+            }
+            let sel = p.ask("Select (e.g. 1 or 1,4; Enter returns): ")?.unwrap_or_default();
+            if sel.trim().is_empty() {
+                return Ok(0);
+            }
+            let ix = crate::resolver::selection::parse_selection(&sel, TOOLS.len(), false)?;
             let mut last = 0;
             for i in ix {
                 last = match i {
                     1 => cmd_clean(ctx, &CleanArgs::default())?,
                     2 => cmd_clean(ctx, &CleanArgs { preserved: true, ..Default::default() })?,
-                    3 => cmd_clean(ctx, &CleanArgs { distfiles: true, ..Default::default() })?,
+                    3 => {
+                        let deep = yes(p, "Deep clean (keep only files of installed versions)? [y/N] ")?;
+                        cmd_clean(ctx, &CleanArgs { distfiles: true, deep, ..Default::default() })?
+                    }
                     4 => cmd_check(ctx, false)?,
-                    6 => {
-                        let w = words(p, "Installed package to rebuild: ");
-                        match w.first() {
-                            Some(q) => cmd_rebuild(ctx, q, Vec::new(), p)?,
+                    5 => cmd_sync(ctx)?,
+                    6 => match words(p, "Installed package to rebuild: ").first() {
+                        Some(q) => cmd_rebuild(ctx, q, Vec::new(), p)?,
+                        None => 0,
+                    },
+                    7 => crate::maint::cmd_resume(ctx, false, false, p)?,
+                    8 => {
+                        let w = words(p, "Packages to fetch (or 'world'): ");
+                        if w.is_empty() {
+                            0
+                        } else {
+                            let world = w.len() == 1 && (w[0] == "world" || w[0] == "@world");
+                            let build = yes(p, "Then build them with downloads disabled? [y/N] ")?;
+                            crate::maint::cmd_fetch(ctx, if world { &[] } else { &w }, world, build, p)?
+                        }
+                    }
+                    9 => {
+                        let deep = yes(p, "Deep clean (keep only binaries of installed versions)? [y/N] ")?;
+                        cmd_clean(ctx, &CleanArgs { binpkgs: true, deep, ..Default::default() })?
+                    }
+                    10 => cmd_clean(ctx, &CleanArgs { logs: true, ..Default::default() })?,
+                    11 => crate::maint::cmd_cpuflags(ctx)?,
+                    12 => {
+                        crate::patches::cmd_patch_list(ctx)?;
+                        let w = words(p, "a <package> <file> to add, r <number> to remove, Enter returns: ");
+                        match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                            ["a", pkg, file] => crate::patches::cmd_patch_add(ctx, pkg, std::path::Path::new(file), false, p)?,
+                            ["r", target] => crate::patches::cmd_patch_remove(ctx, target, p)?,
+                            _ => 0,
+                        }
+                    }
+                    13 => {
+                        cmd_autounmask(ctx, &AutounmaskArgs { action: Some(crate::cli::AutounmaskAction::List), packages: vec![], revert: false, list: false, tidy: false }, p)?;
+                        let w = words(p, "r <number|package> to revert, t to tidy, Enter returns: ");
+                        let action = match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                            ["r", rest @ ..] if !rest.is_empty() => Some(crate::cli::AutounmaskAction::Revert { targets: rest.iter().map(|s| s.to_string()).collect(), all: false }),
+                            ["t"] => Some(crate::cli::AutounmaskAction::Tidy),
+                            _ => None,
+                        };
+                        match action {
+                            Some(a) => cmd_autounmask(ctx, &AutounmaskArgs { action: Some(a), packages: vec![], revert: false, list: false, tidy: false }, p)?,
                             None => 0,
                         }
                     }
-                    _ => cmd_sync(ctx)?,
+                    14 => cmd_news(ctx)?,
+                    15 => crate::extras::cmd_doctor_report(ctx, None)?,
+                    _ => crate::extras::cmd_doctor(ctx)?,
                 };
                 if last != 0 && ctx.cfg.behavior.stop_on_failure { break; }
             }
             Ok(last)
+        }
+        MenuItem::UseFlags => {
+            let Some(pkg) = words(p, "Package: ").first().cloned() else { return Ok(0) };
+            crate::maint::cmd_use(ctx, &pkg, &[], false, p)?;
+            let changes = words(p, "Changes (+flag -flag; Enter for none): ");
+            if changes.is_empty() {
+                return Ok(0);
+            }
+            crate::maint::cmd_use(ctx, &pkg, &changes, false, p)
+        }
+        MenuItem::Variants => {
+            crate::variants::cmd_list(ctx)?;
+            let w = words(p, "Package to build two variants of (or: pick <pkg> <name> | bench <pkg> | drop <pkg>; Enter returns): ");
+            let after = crate::variants::After::default();
+            match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                [] => Ok(0),
+                ["pick", pkg, name] => crate::variants::cmd_pick(ctx, pkg, name, p),
+                ["bench", pkg] => crate::variants::cmd_bench(ctx, pkg, &after, p),
+                ["drop", pkg] => crate::variants::cmd_drop(ctx, pkg, None, p),
+                [pkg] => crate::variants::cmd_variant(ctx, pkg, None, &after, p),
+                _ => {
+                    p.say("Not understood; nothing was run.");
+                    Ok(0)
+                }
+            }
+        }
+        MenuItem::Overlays => {
+            crate::maint::cmd_overlay_list(ctx, false, None)?;
+            let w = words(p, "e <name> to enable, d <name> to disable, a [word] to list available, Enter returns: ");
+            match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                ["e", names @ ..] if !names.is_empty() => crate::maint::cmd_overlay_enable(ctx, &names.iter().map(|s| s.to_string()).collect::<Vec<_>>(), p),
+                ["d", names @ ..] if !names.is_empty() => crate::maint::cmd_overlay_disable(ctx, &names.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false, p),
+                ["a"] => crate::maint::cmd_overlay_list(ctx, true, None),
+                ["a", word] => crate::maint::cmd_overlay_list(ctx, true, Some(word)),
+                _ => Ok(0),
+            }
         }
         MenuItem::RawEmerge => {
             let w = words(p, "emerge arguments: ");
@@ -1379,19 +1481,25 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
             Some(crate::cli::VariantAction::List) => crate::variants::cmd_list(ctx),
             Some(crate::cli::VariantAction::Pick { package, name }) => crate::variants::cmd_pick(ctx, &package, &name, &mut p),
             Some(crate::cli::VariantAction::Drop { package, name }) => crate::variants::cmd_drop(ctx, &package, name.as_deref(), &mut p),
+            Some(crate::cli::VariantAction::Bench { package, bench_cmd, runs }) => {
+                crate::variants::cmd_bench(ctx, &package, &crate::variants::After { no_bench: false, bench_cmd, runs }, &mut p)
+            }
             None => {
-                let pkg = v.package.ok_or_else(|| PortError::Selection("give a package: port variant <pkg> --a '<flags>' --b '<flags>'".into()))?;
-                let specs = vec![
-                    (v.a_name, v.a.unwrap_or_default(), v.a_use.unwrap_or_default()),
-                    (v.b_name, v.b.unwrap_or_default(), v.b_use.unwrap_or_default()),
-                ];
-                if specs[0].0 == specs[1].0 {
-                    return Err(PortError::Selection("the two variants need different names".into()).into());
-                }
-                if specs.iter().all(|(_, f, u)| f.is_empty() && u.is_empty()) {
-                    return Err(PortError::Selection("give flags for at least one variant: --a '<flags>' and/or --b '<flags>' (or --a-use/--b-use)".into()).into());
-                }
-                crate::variants::cmd_build(ctx, &pkg, &specs, &mut p)
+                let pkg = v.package.ok_or_else(|| PortError::Selection("give a package: port variant <pkg> (add --a/--b to skip the chooser)".into()))?;
+                let after = crate::variants::After { no_bench: v.no_bench, bench_cmd: v.bench_cmd, runs: v.runs };
+                let any = v.a.is_some() || v.b.is_some() || v.a_use.is_some() || v.b_use.is_some();
+                let given = if any {
+                    if v.a_name == v.b_name {
+                        return Err(PortError::Selection("the two variants need different names".into()).into());
+                    }
+                    Some(vec![
+                        crate::variants::Spec::from_flags(&v.a_name, v.a.as_deref().unwrap_or(""), v.a_use.as_deref().unwrap_or(""))?,
+                        crate::variants::Spec::from_flags(&v.b_name, v.b.as_deref().unwrap_or(""), v.b_use.as_deref().unwrap_or(""))?,
+                    ])
+                } else {
+                    None
+                };
+                crate::variants::cmd_variant(ctx, &pkg, given, &after, &mut p)
             }
         },
     }

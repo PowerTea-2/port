@@ -468,28 +468,60 @@ Resolution retries (`--backtrack`, `--complete-graph`, `--verbose-conflicts`, `-
 failed install or update; see "When Portage fails".
 
 ## Variant builds
-Build the installed version of a package twice with different flags, keep both as binary packages, and
-install the one you want (and swap later). Portage cannot hold two installs of one version and slot, so the
-variants live in separate PKGDIRs under `/var/cache/port/variants/<cat>/<pn>/<name>/` (`[paths]
-variants_dir`).
+Build the installed version of a package twice with different flags, compare the two, and keep the better
+one. Portage cannot hold two installs of one version and slot, so the variants live as binary packages in
+separate PKGDIRs under `/var/cache/port/variants/<cat>/<pn>/<name>/` (`[paths] variants_dir`).
 
 ```bash
-sudo port variant vim --a '-O3 -march=native' --b '-Os' --b-use '-X'   # build both (names: a, b)
-sudo port variant mesa --a-name lto --a '-flto' --b-name plain --b ''  # custom names
-port variant list                                                      # flags, size, * = installed
-sudo port variant pick vim a                                           # install a; again with b to swap
-sudo port variant drop vim                                             # delete the ones not installed
+sudo port variant vim            # choose each variant's flags step by step, build, compare, keep one
+sudo port variant vim --a '-O3 -march=native' --b '-Os' --b-use '-X'   # the same with flags given
+port variant list                # built variants: flags, size, * = installed
+sudo port variant bench vim      # compare again (--bench-cmd 'vim -es -c q', --runs N)
+sudo port variant pick vim a     # install one (again with the other name to swap)
+sudo port variant drop vim       # delete the variants that are not installed
 ```
 
-- Flags are appended to the package's effective CFLAGS/CXXFLAGS (the same mechanism as `port rebuild`);
-  `--a-use`/`--b-use` put USE changes in the build's environment. Nothing under /etc/portage changes.
-- Builds run `emerge --buildpkgonly --oneshot --nodeps --usepkg=n --getbinpkg=n =cat/pkg-ver` with that
-  variant's `PKGDIR`; dependencies must already be installed. Picking runs `emerge --oneshot --nodeps
-  --usepkgonly` from it.
-- Before starting, port shows both flag sets, the time from your own build history (two builds) and the
-  disk needed (twice the installed size at most), and asks.
-- `drop` without a name removes every variant except the installed one; with a name, that one. The
-  installed package is never removed. Everything is in the action journal (`port history`).
+**Choosing flags.** Without `--a`/`--b`, port asks for each variant what `port rebuild` asks:
+optimization level, CPU tuning, link-time optimization and extra flags (with examples), then USE changes.
+`portui` shows the same steps in its full-screen wizard. Choices are appended to the package's effective
+flags; nothing under /etc/portage changes.
+
+**Building.** Before starting, port shows both variants, the time from your own build history and the disk
+needed, and asks. Builds run `emerge --buildpkgonly --oneshot --nodeps --usepkg=n --getbinpkg=n
+=cat/pkg-ver` with the variant's `PKGDIR`; dependencies must already be installed.
+
+**Comparing.** Each binary package is unpacked to a temporary directory and its main program (the one named
+like the package, else the first in `usr/bin`) is run there with `--version`: one warm-up, then 20 runs (3
+for programs slower than 0.5 s), stdin closed, 10 s limit per run, and never as root (under sudo it runs as
+you). Its own libraries are found through `LD_LIBRARY_PATH`. port measures with `wait4` itself (no extra
+tool):
+
+                                 a               b
+      binary package        50.0 KiB        40.0 KiB ◀
+      installed size       142.0 KiB       118.0 KiB ◀
+      startup (median)       0.61 ms ◀       0.74 ms
+      CPU time (mean)        0.48 ms ◀       0.59 ms
+      peak RAM               3.2 MiB         3.2 MiB
+      In short: a faster startup (18% less), a less CPU time (19% less), b smaller (17% less).
+
+◀ marks a clear winner (2% or more). `--bench-cmd` times something else; its first word must be one of the
+package's own programs. Libraries have no program of their own: give `--bench-cmd` with a program of the
+package, or compare sizes only. `--version` measures start-up; for real work give a command that does it.
+
+**Keeping one.** Then port asks which to keep: that variant is installed (`emerge --oneshot --nodeps
+--usepkgonly --buildpkg=n` from its PKGDIR) and the other is deleted. `both` or Enter keeps everything for
+later (`pick`, `drop`). Every step is in the action journal (`port history`).
+
+## Menus
+Every feature is a `port` subcommand and also reachable from the menus (bare `port`, and `portui`):
+
+| # | Menu | What is behind it |
+| ---: | :--- | :--- |
+| 1–8 | Update, Install, Remove, Search, Inspect, History, Maintenance, Raw emerge | as before |
+| 9 | USE flags of a package | `port use`: show, then optional changes |
+| 10 | Variant builds | `port variant`: wizard, build, compare, keep; also pick/bench/drop |
+| 11 | Overlays | `port overlay`: list, enable, disable, list available |
+| 7 | Maintenance | depclean, preserved rebuild, distfiles (deep), checks, sync, rebuild with flags, resume, fetch first, binpkgs (deep), build logs, CPU flags, patches, autounmask entries, news, bug report, doctor |
 
 ## Bug reports
 `port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,

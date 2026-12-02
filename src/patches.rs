@@ -75,7 +75,8 @@ pub fn cmd_patch_add(ctx: &Ctx, package: &str, file: &Path, this_version: bool, 
     }
     let text = std::fs::read_to_string(file).map_err(|e| PortError::Precondition(format!("{}: {e} (a patch must be text)", file.display())))?;
     if !is_unified_diff(&text) {
-        return Err(PortError::Precondition(format!("{} is not a unified diff (expected ---, +++ and @@ lines)", file.display())).into());
+        let why = if text.trim().is_empty() || !text.lines().any(|l| l.starts_with("--- ")) { "contains no changes (an empty diff?)" } else { "is not a unified diff (expected ---, +++ and @@ lines)" };
+        return Err(PortError::Precondition(format!("{} {why}", file.display())).into());
     }
     let atom = resolve(ctx, &[package.to_string()], false, p)?.remove(0);
     let cp = autounmask::parse_atom(&atom).map(|a| a.cp).unwrap_or_else(|| atom.clone());

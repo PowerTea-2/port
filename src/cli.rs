@@ -389,12 +389,29 @@ pub struct VariantArgs {
     /// Name of variant b
     #[arg(long, default_value = "b")]
     pub b_name: String,
+    /// Do not compare the two builds afterwards
+    #[arg(long)]
+    pub no_bench: bool,
+    /// What to time instead of `<program> --version`; the first word is the variant's own program
+    #[arg(long, value_name = "COMMAND")]
+    pub bench_cmd: Option<String>,
+    /// Timed runs per variant (default 20; 3 for programs slower than 0.5 s)
+    #[arg(long)]
+    pub runs: Option<usize>,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum VariantAction {
     /// Built variants, their flags and size; * marks the installed one
     List,
+    /// Compare built variants (size, startup time, CPU time, peak RAM), then keep one
+    Bench {
+        package: String,
+        #[arg(long, value_name = "COMMAND")]
+        bench_cmd: Option<String>,
+        #[arg(long)]
+        runs: Option<usize>,
+    },
     /// Install one variant from its binary package (also to swap)
     Pick { package: String, name: String },
     /// Delete the variants that are not installed (or one by name)

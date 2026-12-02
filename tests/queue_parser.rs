@@ -8,7 +8,7 @@ fn comma_queue_in_order() {
 
 #[test]
 fn rejects_garbage_and_mixed_exit() {
-    for bad in ["", "0", "10", "a,b", "1,,x", "1,9"] {
+    for bad in ["", "0", "13", "a,b", "1,,x", "1,12"] {
         assert!(parse_queue(bad).is_err(), "{bad}");
     }
 }
