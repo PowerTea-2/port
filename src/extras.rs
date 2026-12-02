@@ -140,11 +140,10 @@ pub fn doctor(cfg: &Config, ctx_exec: &crate::runner::executor::Executor, euid: 
         let found = ctx_exec.which(t.program).is_some();
         v.push(f(if found { Level::Ok } else { Level::Info }, t.program, if found { "found".into() } else { format!("missing ({}): {}", t.package, t.purpose) }));
     }
-    for req in ["portageq"] {
-        if ctx_exec.which(req).is_none() {
-            v.push(f(Level::Fail, req, "required tool missing (sys-apps/portage)".into()));
-        }
+    if ctx_exec.which("portageq").is_none() {
+        v.push(f(Level::Fail, "portageq", "required tool missing (sys-apps/portage)".into()));
     }
+
     v.push(f(Level::Ok, "Config", config_origin.to_string()));
     let state = cfg.paths.state_dir_or_default();
     for (label, dir) in [("History directory", state), ("Session log directory", crate::runner::logging::default_session_dir())] {
