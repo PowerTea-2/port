@@ -1,0 +1,522 @@
+//! Read-only commands: search, info, history, check, belongs, world, why, news, tune, verify.
+use super::*;
+
+pub fn cmd_search(ctx: &Ctx, a: &SearchArgs) -> Result<i32> {
+    eix_ready(ctx)?;
+    stale_warning(ctx);
+    // The vdb scan (thousands of small reads) overlaps with the eix processes.
+    let vdb_path = ctx.cfg.paths.vdb.clone();
+    let scan = std::thread::spawn(move || {
+        let _slot = crate::scheduler::acquire(crate::scheduler::Class::ReadOnly);
+        vdb::scan_names(&vdb_path) // only versions are shown
+    });
+    let src = EixSource { exec: &ctx.exec };
+    let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
+    let ranked = if is_atom(&a.query) {
+        let installed = scan.join().unwrap_or_default();
+        let mut c = src.search(&a.query, SearchMode::Atom)?;
+        crate::resolver::fill_installed(&mut c, &installed);
+        c.into_iter()
+            .map(|candidate| crate::resolver::matching::Ranked { candidate, kind: crate::resolver::matching::MatchKind::Exact, score: 100 })
+            .collect()
+    } else {
+        let dist = if opts.fuzzy { opts.distance } else { 0 };
+        let modes: Vec<SearchMode> = if dist > 0 { vec![SearchMode::Substring, SearchMode::Fuzzy(dist)] } else { vec![SearchMode::Substring] };
+        let mut results = src.search_all(&a.query, &modes).into_iter();
+        let mut cands = results.next().unwrap_or_else(|| Ok(Vec::new()))?;
+        for r in results {
+            crate::resolver::merge(&mut cands, r?);
+        }
+        let installed = scan.join().unwrap_or_default();
+        crate::resolver::fill_installed(&mut cands, &installed);
+        crate::resolver::matching::rank(&a.query, cands, dist as usize)
+    };
+    if ranked.is_empty() {
+        println!("No packages match '{}'.", a.query);
+        return Ok(1);
+    }
+    println!("{} result(s) for '{}'{}\n", ranked.len(), a.query, if ranked.len() > a.limit { format!(" (showing {})", a.limit) } else { String::new() });
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for r in ranked.iter().take(a.limit) {
+        let c = &r.candidate;
+        let ver = c.best_version().map(|v| v.id.clone()).unwrap_or_else(|| "-".into());
+        writeln!(out, "  {} {:<34} {:<12} {}", if c.is_installed() { "✓" } else { " " }, c.atom(), ver, c.description)?;
+    }
+    out.flush()?;
+    drop(out);
+    println!("\n  ✓ = installed. Details: port info <category/package>");
+    Ok(0)
+}
+
+pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
+    crate::resolver::validate_query(&a.package)?;
+    // versions are all this needs: no SLOT/repository read for every installed package
+    let installed = vdb::scan_names(&ctx.cfg.paths.vdb);
+    let atom = if is_atom(&a.package) {
+        a.package.clone()
+    } else {
+        resolve(ctx, std::slice::from_ref(&a.package), false, p)?.remove(0)
+    };
+    let plain = atom.trim_start_matches(|c: char| "=<>~!".contains(c));
+    let plain = plain.split(|c| c == ':' || c == '[').next().unwrap_or(plain);
+    let (cat, name) = plain.split_once('/').unwrap_or(("", plain));
+    let key = match vdb::split_pf(name) {
+        Some((pn, _)) if atom.starts_with(|c: char| "=~<>".contains(c)) => format!("{cat}/{pn}"),
+        _ => format!("{cat}/{name}"),
+    };
+    println!("{atom}");
+    if ctx.exec.which("eix").is_some() {
+        let src = EixSource { exec: &ctx.exec };
+        if let Ok(mut found) = src.search(&key, SearchMode::Atom) {
+            crate::resolver::fill_installed(&mut found, &installed);
+            if let Some(c) = found.first() {
+                if !c.description.is_empty() {
+                    println!("  Description: {}", c.description);
+                }
+                if !c.homepage.is_empty() {
+                    println!("  Homepage:    {}", c.homepage);
+                }
+                println!("  Status:      {}", c.status());
+                println!("  Installed:   {}", if c.installed.is_empty() { "no".to_string() } else { c.installed.join(", ") });
+                println!("  Available:");
+                for v in &c.versions {
+                    let state = if !v.keywords.is_empty() {
+                        v.keywords.clone()
+                    } else {
+                        use crate::backend::eix::Visibility as V;
+                        match v.visibility() {
+                            V::Visible => "available".into(),
+                            V::Testing => "~arch (testing)".into(),
+                            V::NoKeyword => "** (no keywords)".into(),
+                            V::Masked => format!("masked ({})", v.masks.join(", ")),
+                        }
+                    };
+                    println!("    {:<14} {:<10} {state}", v.id, v.repository);
+                }
+            } else {
+                println!("  (not found in the eix index; it may be installed from a removed repository)");
+            }
+        }
+    } else {
+        let iv = vdb::versions_of(&installed, &key);
+        println!("  Installed: {}", if iv.is_empty() { "no".into() } else { iv.join(", ") });
+        println!("  (install app-portage/eix for repository details)");
+    }
+    let mut wanted: Vec<(&str, &str)> = Vec::new();
+    if a.deps { wanted.push(("Dependencies", "depgraph")); }
+    if a.rdeps { wanted.push(("Reverse dependencies", "depends")); }
+    if a.uses { wanted.push(("USE flags", "uses")); }
+    if a.files { wanted.push(("Installed files", "files")); }
+    if wanted.is_empty() {
+        println!("\n  More: port info {} --deps --rdeps --uses --files", a.package);
+        return Ok(0);
+    }
+    // Installed: everything comes from the vdb (no subprocess). Not installed: equery.
+    let inst: Vec<(String, std::path::PathBuf)> = vdb::instances(&ctx.cfg.paths.vdb)
+        .into_iter()
+        .filter(|(cpv, _)| cpv.split_once('/').and_then(|(c, pf)| vdb::split_pf(pf).map(|(n, _)| format!("{c}/{n}"))).as_deref() == Some(key.as_str()))
+        .collect();
+    if !inst.is_empty() {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        for (title, sub) in &wanted {
+            writeln!(out, "\n── {title} ──")?;
+            for (cpv, dir) in &inst {
+                if inst.len() > 1 {
+                    writeln!(out, "{cpv}:")?;
+                }
+                match *sub {
+                    "depgraph" => {
+                        for (var, atoms) in vdb::deps_of(dir) {
+                            writeln!(out, "  {var}:")?;
+                            for a in atoms {
+                                writeln!(out, "    {a}")?;
+                            }
+                        }
+                    }
+                    "depends" => {
+                        for (r, via) in vdb::reverse_deps(&ctx.cfg.paths.vdb, &key) {
+                            writeln!(out, "  {r}  ({})", via.join(", "))?;
+                        }
+                    }
+                    "uses" => {
+                        let on: Vec<String> = vdb::read_var(dir, "USE").unwrap_or_default().split_whitespace().map(String::from).collect();
+                        for f in vdb::read_var(dir, "IUSE").unwrap_or_default().split_whitespace() {
+                            let f = f.trim_start_matches(['+', '-']);
+                            writeln!(out, "  {} {f}", if on.iter().any(|u| u == f) { "+" } else { "-" })?;
+                        }
+                    }
+                    _ => {
+                        for (kind, path) in vdb::contents(dir) {
+                            if kind != "dir" {
+                                writeln!(out, "  {path}")?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.flush()?;
+        return Ok(0);
+    }
+    require_tool(&ctx.exec, "equery", "It provides dependency, USE and file information for packages that are not installed.")?;
+    for (title, sub) in wanted {
+        println!("\n── {title} ──");
+        ctx.exec.run_inherit("equery", &[sub.to_string(), atom.clone()])?;
+    }
+    Ok(0)
+}
+
+pub fn cmd_history(ctx: &Ctx, a: &HistoryArgs) -> Result<i32> {
+    if !a.native && ctx.exec.which("emlop").is_some() {
+        let r = ctx.exec.capture("emlop", &["log".into()])?;
+        if r.outcome.success() {
+            let lines: Vec<&str> = r.stdout.lines().collect();
+            for l in &lines[lines.len().saturating_sub(a.limit)..] {
+                println!("{l}");
+            }
+            print_journal(ctx, a.limit);
+            return Ok(0);
+        }
+        eprintln!("emlop failed; falling back to {}", ctx.cfg.paths.emerge_log.display());
+    }
+    match std::fs::read_to_string(&ctx.cfg.paths.emerge_log) {
+        Ok(text) => print!("{}", history::render(&history::parse(&text), a.limit)),
+        Err(e) => eprintln!("note: cannot read {}: {e}", ctx.cfg.paths.emerge_log.display()),
+    }
+    print_journal(ctx, a.limit);
+    Ok(0)
+}
+
+pub fn cmd_check(ctx: &Ctx, full: bool) -> Result<i32> {
+    let f = workflow::check::run(&ctx.cfg, &ctx.exec, ctx.euid, full);
+    let code = workflow::check::exit_code(&f);
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&crate::jsonout::findings(&f, code));
+    } else {
+        println!("{}", workflow::check::render(&f));
+    }
+    Ok(code)
+}
+
+/// Which installed package owns `path`: read from the vdb's CONTENTS files (no subprocess).
+pub fn cmd_belongs(ctx: &Ctx, path: &str) -> Result<i32> {
+    let abs = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        std::env::current_dir().map(|d| d.join(path).display().to_string()).unwrap_or_else(|_| path.to_string())
+    };
+    let mut owners = vdb::owners(&ctx.cfg.paths.vdb, &abs);
+    // A symlinked directory on the way (e.g. /lib -> usr/lib) is recorded under its real path.
+    if owners.is_empty() {
+        if let Ok(real) = std::fs::canonicalize(&abs) {
+            let real = real.display().to_string();
+            if real != abs {
+                owners = vdb::owners(&ctx.cfg.paths.vdb, &real);
+            }
+        }
+    }
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({ "path": abs, "owners": owners }));
+        return Ok(if owners.is_empty() { 1 } else { 0 });
+    }
+    if owners.is_empty() {
+        println!("{abs}: not owned by any installed package");
+        return Ok(1);
+    }
+    for o in owners {
+        println!("{o}  ({abs})");
+    }
+    Ok(0)
+}
+
+/// Journal locations: the primary (written) first, then the legacy per-user directory (read only).
+pub(crate) fn journal_files(ctx: &Ctx) -> Vec<std::path::PathBuf> {
+    match &ctx.cfg.paths.state_dir {
+        Some(d) => vec![journal::path_in(d)],
+        None => vec![
+            journal::path_in(std::path::Path::new(crate::runner::logging::SYSTEM_STATE_DIR)),
+            journal::path_in(&crate::runner::logging::default_state_dir()),
+        ],
+    }
+}
+
+pub(crate) fn journal_load(ctx: &Ctx) -> Vec<journal::Record> {
+    journal::load_all(&journal_files(ctx))
+}
+
+/// Writes to the primary journal; falls back to the legacy one if that is not writable.
+pub(crate) fn journal_write(ctx: &Ctx, r: &journal::Record) -> std::io::Result<std::path::PathBuf> {
+    let mut last = None;
+    for p in journal_files(ctx) {
+        match journal::append_with_limit(&p, r, ctx.cfg.history.max_bytes) {
+            Ok(()) => return Ok(p),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no journal location")))
+}
+
+pub(crate) fn print_journal(ctx: &Ctx, limit: usize) {
+    let recs = journal_load(ctx);
+    if !recs.is_empty() {
+        println!("\n{}", journal::render(&recs, limit));
+    }
+    let state = ctx.cfg.paths.state_dir.clone().unwrap_or_else(crate::runner::logging::default_state_dir);
+    let acts = workflow::actions::load(&workflow::actions::path_in(&state));
+    if !acts.is_empty() {
+        print!("\n{}", workflow::actions::render(&acts, limit));
+    }
+}
+
+/// Read-only: did the last port rebuild of this package really replace it, with the requested flags?
+pub fn cmd_verify(ctx: &Ctx, a: &VerifyArgs) -> Result<i32> {
+    let q = rebuild::parse_query(&a.package);
+    let recs = journal_load(ctx);
+    let rec = recs
+        .iter()
+        .filter(|r| r.state != "started" || a.include_interrupted)
+        .filter(|r| {
+            let c = rebuild::parse_query(&r.atom).cat_pn;
+            c == q.cat_pn || c.split('/').nth(1) == Some(q.cat_pn.as_str())
+        })
+        .max_by_key(|r| r.start);
+    let Some(rec) = rec else {
+        println!("No port rebuild of '{}' found in the journal ({}).", a.package, journal_files(ctx).iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+        if ctx.euid != 0 {
+            println!("Rebuilds made before v0.3.1 were journaled in root's home; try:  sudo port verify {}", a.package);
+        }
+        let installed = vdb::scan(&ctx.cfg.paths.vdb);
+        for t in rebuild::matching_instances(&installed, &q) {
+            let dir = ctx.cfg.paths.vdb.join(t.cat_pn.split('/').next().unwrap_or("")).join(format!("{}-{}", t.cat_pn.rsplit('/').next().unwrap_or(""), t.version));
+            let e = verify::read_entry(&dir);
+            println!("\nInstall record for {}:", t.label());
+            println!("  BUILD_TIME: {}", e.build_time.map(verify::utc).unwrap_or_else(|| "(missing)".into()));
+            for (k, v) in &e.flags {
+                println!("  {k}: {v}");
+            }
+        }
+        return Ok(1);
+    };
+    let cat_pn = rebuild::parse_query(&rec.atom).cat_pn;
+    let (cat, pn) = cat_pn.split_once('/').unwrap_or(("", &cat_pn));
+    // The installed instance(s) of this package, any version: an upgrade must be visible.
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let versions: Vec<String> = installed.iter().filter(|p| p.category == cat && p.name == pn && (rec.slot.is_empty() || p.slot == rec.slot)).map(|p| p.version.clone()).collect();
+    let entry = verify::read_entry(&ctx.cfg.paths.vdb.join(cat).join(format!("{pn}-{}", versions.first().cloned().unwrap_or_else(|| rec.installed_version.clone()))));
+    let checks = verify::verify(rec, &versions, &entry);
+    println!("{}", verify::render(rec, &checks));
+    Ok(if verify::all_ok(&checks) { 0 } else { 1 })
+}
+
+/// Read-only: shows which vdb file each recorded build variable comes from, per installed instance.
+pub fn cmd_debug_vdb(ctx: &Ctx, package: &str) -> Result<i32> {
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let found = rebuild::matching_instances(&installed, &resolve_installed_query(&installed, package)?);
+    if found.is_empty() {
+        return Err(PortError::Precondition(format!("{package} is not installed")).into());
+    }
+    for t in found {
+        let (cat, pn) = t.cat_pn.split_once('/').unwrap_or(("", &t.cat_pn));
+        let dir = vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &t.version);
+        println!("{}  ({})", t.label(), dir.display());
+        for v in vdb::RECORDED_VARS {
+            match vdb::recorded_flag(&dir, v) {
+                Some((src, val)) => println!("  {v:<9} {val}\n            from {}", src.display()),
+                None => println!("  {v:<9} unavailable (no build-info/{v} and no {v} file)"),
+            }
+        }
+        println!("  (RUSTFLAGS is never recorded by Portage, so a --rustflags rebuild cannot be confirmed from here)");
+        println!("  (environment.bz2 is never used: it is the pre-build environment, not the post-filter flags)");
+    }
+    Ok(0)
+}
+
+/// Atoms from the world file; `@sets` are listed separately.
+pub(crate) fn read_world(ctx: &Ctx) -> Result<Vec<String>, PortError> {
+    let t = std::fs::read_to_string(&ctx.cfg.paths.world_file)
+        .map_err(|e| PortError::Precondition(format!("cannot read {}: {e}", ctx.cfg.paths.world_file.display())))?;
+    Ok(t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect())
+}
+
+/// Read-only: @world contents with installed version, slot and last build timestamp.
+pub fn cmd_world(ctx: &Ctx) -> Result<i32> {
+    use std::io::Write;
+    let world = read_world(ctx)?;
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    // one index by category/name instead of a scan of every package per @world entry
+    let mut by_cp: std::collections::HashMap<String, Vec<vdb::InstalledPkg>> = std::collections::HashMap::new();
+    for p in installed {
+        by_cp.entry(p.atom()).or_default().push(p);
+    }
+    let lookup = |atom: &str| -> Vec<rebuild::Target> {
+        let q = rebuild::parse_query(atom);
+        by_cp.get(&q.cat_pn).map(|v| rebuild::matching_instances(v, &q)).unwrap_or_default()
+    };
+    // only BUILD_TIME is needed (not every recorded compiler flag)
+    let built = |t: &rebuild::Target| {
+        let (cat, pn) = t.cat_pn.split_once('/').unwrap_or(("", &t.cat_pn));
+        vdb::build_time(&vdb::pkg_dir(&ctx.cfg.paths.vdb, cat, pn, &t.version))
+    };
+    if crate::jsonout::on() {
+        let rows: Vec<serde_json::Value> = world
+            .iter()
+            .map(|atom| {
+                let inst: Vec<serde_json::Value> = if atom.starts_with('@') {
+                    Vec::new()
+                } else {
+                    lookup(atom).iter().map(|t| serde_json::json!({"version": t.version, "slot": t.slot, "build_time": built(t)})).collect()
+                };
+                serde_json::json!({"atom": atom, "is_set": atom.starts_with('@'), "installed": inst})
+            })
+            .collect();
+        crate::jsonout::emit(&serde_json::json!({"world": rows}));
+        return Ok(0);
+    }
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    writeln!(out, "{:<40} {:<14} {:<8} {}", "atom", "version", "slot", "last built (UTC)")?;
+    for atom in world {
+        if atom.starts_with('@') {
+            writeln!(out, "{atom:<40} (package set)")?;
+            continue;
+        }
+        let found = lookup(&atom);
+        if found.is_empty() {
+            writeln!(out, "{atom:<40} {:<14} {:<8} -", "(not installed)", "-")?;
+        }
+        for t in found {
+            writeln!(
+                out,
+                "{atom:<40} {:<14} {:<8} {}",
+                t.version,
+                if t.slot.is_empty() { "-" } else { &t.slot },
+                built(&t).map(verify::utc).unwrap_or_else(|| "-".into())
+            )?;
+        }
+    }
+    out.flush()?;
+    Ok(0)
+}
+
+/// A bare name (`alacritty`) is matched against installed packages; several categories is an error
+/// that lists them. Anything with a `/` is used as given.
+pub fn resolve_installed_query(installed: &[vdb::InstalledPkg], text: &str) -> Result<rebuild::Query, PortError> {
+    let mut q = rebuild::parse_query(text);
+    if q.cat_pn.contains('/') {
+        return Ok(q);
+    }
+    let mut hits: Vec<String> = installed.iter().map(|p| p.atom()).filter(|a| a.split_once('/').map_or(false, |(_, n)| n == q.cat_pn)).collect();
+    hits.sort();
+    hits.dedup();
+    match hits.len() {
+        0 => Err(PortError::Precondition(format!("{} is not installed", q.cat_pn))),
+        1 => {
+            q.cat_pn = hits.remove(0);
+            Ok(q)
+        }
+        _ => Err(PortError::Precondition(format!("{} matches several installed packages: {}; use the full category/name", q.cat_pn, hits.join(", ")))),
+    }
+}
+
+/// Read-only: explicit @world member, or a dependency of which installed packages.
+pub fn cmd_why(ctx: &Ctx, atom: &str) -> Result<i32> {
+    use std::io::Write;
+    // names and versions are enough here: no SLOT/repository reads for every package
+    let installed = vdb::scan_names(&ctx.cfg.paths.vdb);
+    let q = resolve_installed_query(&installed, atom)?;
+    let found = rebuild::matching_instances(&installed, &q);
+    if found.is_empty() {
+        if vdb::being_merged(&ctx.cfg.paths.vdb, &q.cat_pn) {
+            return Err(PortError::Precondition(format!("{} is being merged right now; ask again when emerge has finished", q.cat_pn)).into());
+        }
+        return Err(PortError::Precondition(format!("{} is not installed", q.cat_pn)).into());
+    }
+    let in_world: Vec<String> = read_world(ctx)?
+        .into_iter()
+        .filter(|w| !w.starts_with('@') && rebuild::parse_query(w).cat_pn == q.cat_pn)
+        .collect();
+    if !in_world.is_empty() {
+        println!("{} is in @world (explicitly installed): {}", q.cat_pn, in_world.join(", "));
+    } else {
+        println!("{} is not in @world: it is installed as a dependency.", q.cat_pn);
+    }
+    // Reverse dependencies from the vdb's recorded *DEPEND files (no subprocess).
+    let deps = vdb::reverse_deps(&ctx.cfg.paths.vdb, &q.cat_pn);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    if deps.is_empty() {
+        writeln!(out, "Nothing installed depends on it.")?;
+    } else {
+        writeln!(out, "Required by:")?;
+        for (cpv, via) in deps {
+            writeln!(out, "  {cpv}  ({})", via.join(", "))?;
+        }
+    }
+    out.flush()?;
+    Ok(0)
+}
+
+/// Unread items from `eselect news list` lines like `  [1]   N  2024-01-02  Title`.
+pub fn parse_unread_news(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let t = l.trim_start();
+            let rest = t.strip_prefix('[')?.split_once(']')?.1.trim_start();
+            let rest = rest.strip_prefix('N')?;
+            let rest = rest.trim_start();
+            let (date, title) = rest.split_once(char::is_whitespace)?;
+            (date.len() == 10 && date.as_bytes()[4] == b'-').then(|| (date.to_string(), title.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Read-only: unread news; reading happens in the user's pager via eselect, not inside port.
+pub fn cmd_news(ctx: &Ctx) -> Result<i32> {
+    require_tool(&ctx.exec, "eselect", "It is needed to list news items.")?;
+    // `count new` is what preflight uses and is reliable; `list` can exit non-zero when there is nothing to list.
+    let count = ctx.exec.capture("eselect", &["news".into(), "count".into(), "new".into()]).map_err(|e| PortError::Precondition(e.to_string()))?;
+    if count.outcome.success() && count.stdout.trim() == "0" {
+        if crate::jsonout::on() {
+            crate::jsonout::emit(&serde_json::json!({"unread": []}));
+        } else {
+            println!("No unread news.");
+        }
+        return Ok(0);
+    }
+    let r = ctx.exec.capture("eselect", &["news".into(), "list".into()]).map_err(|e| PortError::Precondition(e.to_string()))?;
+    let unread = parse_unread_news(&r.stdout);
+    if !r.outcome.success() && unread.is_empty() {
+        let why = format!("{}{}", r.stdout, r.stderr).trim().to_string();
+        return Err(PortError::Precondition(format!("eselect news list failed (exit {}){}", r.outcome.code(), if why.is_empty() { String::new() } else { format!(": {why}") })).into());
+    }
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({"unread": unread.iter().map(|(d, t)| serde_json::json!({"date": d, "title": t})).collect::<Vec<_>>()}));
+        return Ok(0);
+    }
+    if unread.is_empty() {
+        println!("No unread news.");
+        return Ok(0);
+    }
+    println!("{} unread news item(s):", unread.len());
+    for (d, t) in unread {
+        println!("  {d}  {t}");
+    }
+    println!("\nRead them with:  eselect news read");
+    Ok(0)
+}
+
+/// Read-only advisor. Prints estimates and never modifies any configuration file.
+pub fn cmd_tune(ctx: &Ctx, a: &crate::cli::TuneArgs) -> Result<i32> {
+    use crate::cli::TuneProfile;
+    let profile = match a.profile {
+        TuneProfile::Fast => crate::tune::Profile::Fast,
+        TuneProfile::Balanced => crate::tune::Profile::Balanced,
+        TuneProfile::Quiet => crate::tune::Profile::Quiet,
+    };
+    if !ctx.cfg.tuning.collect {
+        println!("Collection is off ([tuning] collect = false); showing what is already recorded.");
+    }
+    let runs = crate::tune::load_runs(&tuning_path(ctx));
+    print!("{}", crate::tune::render(&crate::tune::advise(&runs, profile)));
+    Ok(0)
+}

@@ -92,18 +92,21 @@ fn portageq_is_called_once_with_all_variables() {
 
 #[test]
 fn raw_emerge_and_passthroughs_never_run_preflight() {
-    let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands.rs")).unwrap();
-    let raw_fn = &src[src.find("pub fn cmd_raw_emerge").unwrap()..];
-    let raw_fn = &raw_fn[..raw_fn.find("\npub fn").unwrap()];
-    assert!(!raw_fn.contains("preflight"));
-    let dispatch = &src[src.find("pub fn dispatch").unwrap()..];
-    let dispatch = &dispatch[..dispatch[10..].find("\npub fn ").map_or(dispatch.len(), |i| i + 10)];
-    assert!(!dispatch.contains("preflight::"), "dispatch itself must not run preflight");
-    // the only run_all call sits in the dashboard
-    assert_eq!(src.matches("preflight::run_all").count(), 0, "the dashboard no longer blocks on checks");
-    assert_eq!(src.matches("preflight::spawn_all").count(), 1);
-    let dash = &src[src.find("fn run_dashboard").unwrap()..];
-    assert!(dash[..dash.find("\npub fn dispatch").unwrap()].contains("preflight::spawn_all"));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    let section = |src: &str, start: &str| -> String {
+        let s = &src[src.find(start).unwrap()..];
+        let end = s[start.len()..].find("\npub fn ").or_else(|| s[start.len()..].find("\nfn ")).map_or(s.len(), |i| i + start.len());
+        s[..end].to_string()
+    };
+    let install = read("install_cmd.rs");
+    assert!(!section(&install, "pub fn cmd_raw_emerge").contains("preflight"));
+    assert!(!section(&read("mod.rs"), "pub fn dispatch").contains("preflight::"), "dispatch itself must not run preflight");
+    // the only spawn_all call sits in the dashboard; nothing blocks on the checks
+    let all: String = std::fs::read_dir(&dir).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+    assert_eq!(all.matches("preflight::run_all").count(), 0, "the dashboard no longer blocks on checks");
+    assert_eq!(all.matches("preflight::spawn_all").count(), 1);
+    assert!(section(&read("menu.rs"), "fn run_dashboard").contains("preflight::spawn_all"));
 }
 
 /// `cargo test --test preflight bench -- --ignored --nocapture` prints startup cost.

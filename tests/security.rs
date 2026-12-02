@@ -52,7 +52,7 @@ fn no_nested_sudo_or_setuid_anywhere() {
         }
         // The one place that may name sudo/doas is the dashboard elevation module; it refuses to run
         // as root (see its `plan` guard and tests). Nothing else may.
-        let elevation_module = p.ends_with("elevate.rs") || p.ends_with("config.rs") || p.ends_with("commands.rs");
+        let elevation_module = p.ends_with("elevate.rs") || p.ends_with("config.rs") || p.ends_with("commands/menu.rs");
         let banned_here: &[&str] = if elevation_module {
             &["setuid(", "seteuid(", "setgid(", "setresuid(", "chmod u+s", "S_ISUID"]
         } else {
