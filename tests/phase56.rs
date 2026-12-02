@@ -244,3 +244,23 @@ fn variant_cli_shapes() {
     assert!(matches!(p(&["variant", "drop", "vim"]), Command::Variant(v) if v.action == Some(VariantAction::Drop { package: "vim".into(), name: None })));
     assert!(matches!(p(&["patch", "add", "vim", "fix.patch", "--this-version"]), Command::Patch { .. }));
 }
+
+#[test]
+fn variant_chooser_has_no_rebuild_question_and_enter_moves_on() {
+    let e = Env::new();
+    fake_emerge(&e);
+    let ctx = e.ctx();
+    let t = port_cli::workflow::rebuild::Target { cat_pn: "sys-apps/which".into(), version: "2.23".into(), slot: "0".into(), repo: "gentoo".into() };
+    // exactly the answers from the first real run: variant A, then b with Enter on the last steps
+    // a GCC that accepts -march=native, like the author's machine
+    write_script(&e.p("bin"), "cc", "case \"$*\" in *--version*) echo 'cc (Gentoo 16.1.0) 16.1.0'; echo 'Copyright (C) 2026 Free Software Foundation, Inc.';; esac\nexit 0");
+    e.tool("portageq", "case \"$*\" in *CC*) echo cc;; *) echo '-O2 -pipe';; esac");
+    let mut s = answers(&["A", "4", "2", "2", "-fno-plt", "", "", "2", "1", "1", "", ""]);
+    let specs = variants::wizard_specs(&ctx, &t, &mut s).unwrap().expect("not cancelled");
+    assert_eq!(specs.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["A", "b"]);
+    assert!(specs[0].describe.contains("-Ofast") && specs[0].describe.contains("-fno-plt"));
+    assert!(specs[1].describe.contains("-O2"));
+    assert!(!s.1.iter().any(|q| q.contains("Rebuild with these flags")), "{:?}", s.1);
+    assert!(s.1.iter().any(|q| q.contains("Flags for variant b of sys-apps/which-2.23")));
+    assert!(s.0.is_empty(), "every answer was used");
+}

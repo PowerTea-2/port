@@ -183,14 +183,15 @@ pub fn wizard_specs(ctx: &Ctx, t: &Target, p: &mut dyn Prompter) -> Result<Optio
         if specs.iter().any(|s| s.name == name) {
             return Err(PortError::Selection("the two variants need different names".into()).into());
         }
+        let heading = format!("Flags for variant {name} of {} ({}). Choices are appended to the flags it uses now; you confirm both variants together before anything is built.", t.cpv(), tc.name());
         #[cfg(feature = "tui")]
         let picked = if crate::entry::frontend() == crate::entry::Frontend::Tui {
             crate::ui::flags::run_wizard(&crate::commands::load_theme(ctx), &tc, &format!("{} — variant {name}", t.label()))?
         } else {
-            rebuild::text_wizard(p, &tc, &format!("{} — variant {name}", t.label()))?
+            rebuild::text_wizard_for(p, &tc, &heading, None)?
         };
         #[cfg(not(feature = "tui"))]
-        let picked = rebuild::text_wizard(p, &tc, &format!("{} — variant {name}", t.label()))?;
+        let picked = rebuild::text_wizard_for(p, &tc, &heading, None)?;
         let Some(c) = picked else { return Ok(None) };
         let overrides = c.overrides(&tc);
         let describe = {

@@ -502,6 +502,12 @@ pub fn lto_options(tc: &Toolchain) -> Vec<(Lto, String, String)> {
 /// Plain-text flag chooser (the `port` CLI; `portui` uses the full-screen wizard). Each step is a
 /// numbered list; Enter keeps the first entry ("keep current"). Returns None when cancelled.
 pub fn text_wizard(p: &mut dyn crate::resolver::selection::Prompter, tc: &Toolchain, target: &str) -> anyhow::Result<Option<Choices>> {
+    text_wizard_for(p, tc, &format!("Rebuild {target} with {}. Choices are appended to the flags it uses now.", tc.name()), Some("Rebuild with these flags? [y/N] "))
+}
+
+/// The chooser with its own heading. `confirm`: a final yes/no question (default no); `None` when
+/// the caller confirms everything at once later (variant builds).
+pub fn text_wizard_for(p: &mut dyn crate::resolver::selection::Prompter, tc: &Toolchain, heading: &str, confirm: Option<&str>) -> anyhow::Result<Option<Choices>> {
     fn pick<T: Copy>(p: &mut dyn crate::resolver::selection::Prompter, title: &str, opts: &[(T, String, String)]) -> anyhow::Result<Option<T>> {
         p.say(&format!("\n{title}:"));
         for (i, (_, l, d)) in opts.iter().enumerate() {
@@ -522,7 +528,7 @@ pub fn text_wizard(p: &mut dyn crate::resolver::selection::Prompter, tc: &Toolch
             }
         }
     }
-    p.say(&format!("Rebuild {target} with {}. Choices are appended to the flags it uses now.", tc.name()));
+    p.say(heading);
     let opt: Vec<(Opt, String, String)> = opt_options().into_iter().map(|(o, l, d)| (o, l.to_string(), d.to_string())).collect();
     let Some(opt) = pick(p, "Optimization level", &opt)? else { return Ok(None) };
     let Some(cpu) = pick(p, "CPU tuning", &cpu_options(tc))? else { return Ok(None) };
@@ -536,7 +542,8 @@ pub fn text_wizard(p: &mut dyn crate::resolver::selection::Prompter, tc: &Toolch
     for o in c.overrides(tc) {
         p.say(&format!("  {}: append {}", o.var.name(), o.value));
     }
-    let ok = p.ask("Rebuild with these flags? [y/N] ")?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+    let Some(q) = confirm else { return Ok(Some(c)) };
+    let ok = p.ask(q)?.map_or(false, |a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
     Ok(ok.then_some(c))
 }
 
