@@ -333,7 +333,8 @@ pub fn drive(
 }
 
 /// Returns the approved queue, or None when the user exits. `feed`: background checks to show.
-pub fn pick_actions(theme: &Theme, bin: &mut BinpkgMode, banner: Vec<String>, mouse: bool, feed: Option<Feed>, elevating: bool) -> Result<Option<Vec<MenuItem>>> {
+/// `notice`: shown in the status line (e.g. config changes made by the run that just finished).
+pub fn pick_actions(theme: &Theme, bin: &mut BinpkgMode, banner: Vec<String>, mouse: bool, feed: Option<Feed>, elevating: bool, notice: Option<String>) -> Result<Option<Vec<MenuItem>>> {
     let mut tui = Tui::enter_with(mouse)?;
     crate::timing::mark("terminal ready");
     #[cfg(feature = "test-shims")]
@@ -342,6 +343,9 @@ pub fn pick_actions(theme: &Theme, bin: &mut BinpkgMode, banner: Vec<String>, mo
     }
     let mut dash = Dash::new(*bin, banner);
     dash.elevating = elevating;
+    if let Some(n) = notice {
+        dash.status = n;
+    }
     let mouse_on = tui.mouse;
     let mut feed = feed;
     let mut got: Vec<crate::preflight::Fact> = Vec::new();

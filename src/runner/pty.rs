@@ -191,7 +191,20 @@ pub fn run_headless(
     program: &str,
     args: &[String],
     env: &[(String, String)],
+    log: Option<&mut SessionLog>,
+) -> Result<PtyResult> {
+    run_headless_watch(exec, program, args, env, log, &mut |_| {})
+}
+
+/// `run_headless` that also hands every finished line, and the line being written (progress
+/// counters rewritten with `\r`), to `watch` as the output arrives.
+pub fn run_headless_watch(
+    exec: &Executor,
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
     mut log: Option<&mut SessionLog>,
+    watch: &mut dyn FnMut(&str),
 ) -> Result<PtyResult> {
     let mut s = PtySession::spawn(exec, program, args, env, 40, 120)?;
     let mut asm = LineAssembler::new(5000);
@@ -207,6 +220,10 @@ pub fn run_headless(
             }
             for line in asm.feed(&data) {
                 declined |= is_decline_line(&line);
+                watch(&line);
+            }
+            if !asm.partial().is_empty() {
+                watch(asm.partial());
             }
         }
         if s.finished() {

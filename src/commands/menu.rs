@@ -192,8 +192,11 @@ pub(crate) fn run_dashboard(ctx: &Ctx) -> Result<i32> {
     let theme = load_theme(ctx);
     let mut p = StdioPrompter;
     let mut bin = ctx.cfg.binpkg.mode;
+    let journals = change_journals(ctx);
+    let mut notice: Option<String> = None;
     loop {
-        let Some(items) = ui::app::pick_actions(&theme, &mut bin, banner.clone(), ctx.cfg.interface.mouse, feed.take(), ctx.euid != 0 && ctx.cfg.behavior.elevation != crate::config::Elevation::None)? else { return Ok(0) };
+        let Some(items) = ui::app::pick_actions(&theme, &mut bin, banner.clone(), ctx.cfg.interface.mouse, feed.take(), ctx.euid != 0 && ctx.cfg.behavior.elevation != crate::config::Elevation::None, notice.take())? else { return Ok(0) };
+        let marks = journal_marks(&journals);
         if ctx.euid != 0 && items.iter().any(|i| i.needs_root()) {
             // Needs root: re-run this queue through sudo/doas on this terminal. The tool asks for the
             // password itself; afterwards we are back here.
@@ -201,6 +204,7 @@ pub(crate) fn run_dashboard(ctx: &Ctx) -> Result<i32> {
         } else {
             run_items(ctx, &items, &mut p, bin);
         }
+        notice = config_changes_since(&journals, &marks);
         match p.ask("\nPress Enter to return to the menu (q to quit): ")? {
             Some(a) if a.trim().eq_ignore_ascii_case("q") => return Ok(0),
             None => return Ok(0),
@@ -221,30 +225,41 @@ pub(crate) fn run_text_menu(ctx: &Ctx) -> Result<i32> {
     for l in larry_banner(ctx, &[]) {
         println!("{l}");
     }
-    println!("port — choose actions (e.g. 1 or 1,4; Enter or q quits). Full-screen dashboard: portui\n");
-    let items = &ui::menu::ITEMS;
-    for (i, (m, label)) in items.iter().enumerate() {
-        let tag = if ctx.euid != 0 && m.needs_root() { "  [root]" } else { "" };
-        println!("  {:>2}. {label}{tag}", i + 1);
-    }
-    print!("\n> ");
-    std::io::stdout().flush()?;
     let mut p = StdioPrompter;
-    let Some(answer) = p.ask("")? else { return Ok(0) };
-    let a = answer.trim();
-    if a.is_empty() || a.eq_ignore_ascii_case("q") {
-        return Ok(0);
-    }
-    let picked = ui::menu::parse_queue_groups(a)?;
-    if picked.contains(&MenuItem::Exit) {
-        return Ok(0);
-    }
     let bin = ctx.cfg.binpkg.mode;
-    if ctx.euid != 0 && picked.iter().any(|i| i.needs_root()) {
-        return Ok(elevate_queue(ctx, &picked, bin).unwrap_or(crate::exitcode::PRECONDITION));
+    let mut last = 0;
+    // Like the dashboard: back to the menu after each run until Enter or q.
+    loop {
+        println!("port — choose actions (e.g. 1 or 1,4; Enter or q quits). Full-screen dashboard: portui\n");
+        for (i, (m, label)) in ui::menu::ITEMS.iter().enumerate() {
+            let tag = if ctx.euid != 0 && m.needs_root() { "  [root]" } else { "" };
+            println!("  {:>2}. {label}{tag}", i + 1);
+        }
+        print!("\n> ");
+        std::io::stdout().flush()?;
+        let Some(answer) = p.ask("")? else { return Ok(last) };
+        let a = answer.trim();
+        if a.is_empty() || a.eq_ignore_ascii_case("q") {
+            return Ok(last);
+        }
+        let picked = match ui::menu::parse_queue_groups(a) {
+            Ok(x) => x,
+            Err(e) => {
+                println!("{e}\n");
+                continue;
+            }
+        };
+        if picked.contains(&MenuItem::Exit) {
+            return Ok(last);
+        }
+        last = if ctx.euid != 0 && picked.iter().any(|i| i.needs_root()) {
+            elevate_queue(ctx, &picked, bin).unwrap_or(crate::exitcode::PRECONDITION)
+        } else {
+            run_items(ctx, &picked, &mut p, bin);
+            0
+        };
+        println!();
     }
-    run_items(ctx, &picked, &mut p, bin);
-    Ok(0)
 }
 
 /// Larry's banner lines for this launch, or empty when Larry is off or has nothing true to say.

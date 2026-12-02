@@ -182,7 +182,27 @@ impl RealRunner<'_> {
         }
         if step.mode == RunMode::Summarized && !self.ctx.no_tui {
             println!("{}... (full output in the session log)", step.name);
-            return match run_headless(&self.ctx.exec, &step.program, &step.arguments, &step.env, self.log.as_mut()) {
+            // one live status line on a terminal: which repository is syncing, eix progress
+            let live = std::io::stdout().is_terminal();
+            let mut shown = String::new();
+            let mut status = |line: &str| {
+                if !live {
+                    return;
+                }
+                if let Some(s) = live_status(line) {
+                    if s != shown {
+                        use std::io::Write;
+                        print!("\r\x1b[2K  … {s}");
+                        let _ = std::io::stdout().flush();
+                        shown = s;
+                    }
+                }
+            };
+            let res = crate::runner::pty::run_headless_watch(&self.ctx.exec, &step.program, &step.arguments, &step.env, self.log.as_mut(), &mut status);
+            if live && !shown.is_empty() {
+                print!("\r\x1b[2K");
+            }
+            return match res {
                 Ok(r) => {
                     let summary = summarize_step(&step.program, &r.lines);
                     for l in &summary {
@@ -243,6 +263,75 @@ pub(crate) fn update_tools(ctx: &Ctx) -> update::Tools {
         emaint: ctx.exec.which("emaint").is_some(),
         eix_by_sync_hook: ctx.exec.which("eix-update").is_some() && crate::backend::eix::sync_hook_runs_eix(&ctx.cfg.paths.etc_dir.join("portage")),
     }
+}
+
+/// The change journals a run may write to: this process's, and root's (an elevated run from the
+/// dashboard writes /var/lib/port while the dashboard runs as the user). Deduplicated.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the dashboard
+pub(crate) fn change_journals(ctx: &Ctx) -> Vec<std::path::PathBuf> {
+    let mut v = vec![change_journal(ctx)];
+    let sys = config_journal::path_in(std::path::Path::new(crate::runner::logging::SYSTEM_STATE_DIR));
+    if !v.contains(&sys) {
+        v.push(sys);
+    }
+    v
+}
+
+/// Event counts per journal, to compare after a run.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the dashboard
+pub(crate) fn journal_marks(paths: &[std::path::PathBuf]) -> Vec<usize> {
+    paths.iter().map(|p| config_journal::read_events(p).len()).collect()
+}
+
+/// One line about entries added or removed under /etc/portage since `marks` (for the dashboard).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))] // used by the dashboard
+pub(crate) fn config_changes_since(paths: &[std::path::PathBuf], marks: &[usize]) -> Option<String> {
+    let mut added: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    for (p, m) in paths.iter().zip(marks) {
+        for e in config_journal::read_events(p).into_iter().skip(*m) {
+            match e.event.as_str() {
+                "added" => added.push(format!("#{} {}", e.id, if e.kind.is_empty() { "entry".to_string() } else { e.kind.clone() })),
+                "removed" => removed.push(format!("#{}", e.id)),
+                _ => {}
+            }
+        }
+    }
+    if added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !added.is_empty() {
+        parts.push(format!("added {}", added.join(", ")));
+    }
+    if !removed.is_empty() {
+        parts.push(format!("removed {}", removed.join(", ")));
+    }
+    Some(format!("/etc/portage changed: {} · details: port autounmask list", parts.join("; ")))
+}
+
+/// The live status for one output line of a quiet step, if the line says what is happening.
+pub(crate) fn live_status(line: &str) -> Option<String> {
+    let l = line.trim();
+    if let Some(rest) = l.strip_prefix(">>> Syncing repository '") {
+        return rest.split('\'').next().map(|r| format!("syncing {r}"));
+    }
+    if let Some(rest) = l.strip_prefix("Action: sync for repo: ") {
+        return rest.split(',').next().map(|r| format!("{} synced", r.trim()));
+    }
+    if let Some(rest) = l.strip_prefix("Reading category") {
+        // "Reading category  92|189 ( 48): gui-desq..."
+        let counts = rest.split_whitespace().next()?;
+        let (n, total) = counts.split_once('|')?;
+        return Some(format!("eix: reading category {n} of {total}"));
+    }
+    if l.starts_with("Writing database file") {
+        return Some("eix: writing the index".into());
+    }
+    if l.starts_with("Applying masks") || l.starts_with("Calculating hash tables") {
+        return Some("eix: finishing".into());
+    }
+    None
 }
 
 /// Short, plain-language summary of a `RunMode::Summarized` step's output.
@@ -649,5 +738,35 @@ pub(crate) fn after_run(ctx: &Ctx, wf: &Workflow, ok: bool, secs: u64, log_offse
             let (s, b) = crate::notify::message(&wf.name, ok, secs);
             crate::notify::send(&ctx.exec, uid, &s, &b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{config_changes_since, journal_marks, live_status};
+    use crate::workflow::config_journal::{append, path_in, Event};
+
+    #[test]
+    fn dashboard_notice_lists_changes_made_during_the_run() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let paths = vec![path_in(a.path()), path_in(b.path())];
+        let ev = |id: u64, event: &str, kind: &str| Event { id, event: event.into(), kind: kind.into(), ..Default::default() };
+        append(&paths[0], &[ev(1, "added", "keyword")]).unwrap();
+        let marks = journal_marks(&paths);
+        assert_eq!(config_changes_since(&paths, &marks), None, "nothing new yet");
+        append(&paths[1], &[ev(7, "added", "use"), ev(8, "added", "patch")]).unwrap();
+        append(&paths[0], &[ev(1, "removed", "")]).unwrap();
+        let n = config_changes_since(&paths, &marks).unwrap();
+        assert_eq!(n, "/etc/portage changed: added #7 use, #8 patch; removed #1 · details: port autounmask list");
+    }
+
+    #[test]
+    fn live_status_lines() {
+        assert_eq!(live_status(">>> Syncing repository 'guru' into '/var/db/repos/guru'...").as_deref(), Some("syncing guru"));
+        assert_eq!(live_status("Action: sync for repo: gentoo, returned code = 0").as_deref(), Some("gentoo synced"));
+        assert_eq!(live_status("     Reading category  92|189 ( 48): gui-desq...").as_deref(), Some("eix: reading category 92 of 189"));
+        assert_eq!(live_status("Writing database file /var/cache/eix/portage.eix...").as_deref(), Some("eix: writing the index"));
+        assert_eq!(live_status(" * ERROR: gui-wm/newm-9999::wayland-desktop failed (depend phase):"), None);
     }
 }
