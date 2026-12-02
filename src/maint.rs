@@ -272,7 +272,15 @@ pub fn cmd_overlay_list(ctx: &Ctx, available: bool, query: Option<&str>) -> Resu
     Ok(0)
 }
 
+fn check_repo_names(names: &[String]) -> Result<(), PortError> {
+    match names.iter().find(|n| !crate::resolver::validate::repo_name_ok(n)) {
+        Some(n) => Err(PortError::Selection(format!("'{n}' is not a repository name (letters, digits, _ and -; not starting with -)"))),
+        None => Ok(()),
+    }
+}
+
 pub fn cmd_overlay_enable(ctx: &Ctx, names: &[String], p: &mut dyn Prompter) -> Result<i32> {
+    check_repo_names(names)?;
     if !dry_run() {
         require_root(ctx.euid, "overlay enable", &format!("overlay enable {}", names.join(" ")))?;
     }
@@ -296,6 +304,7 @@ pub fn cmd_overlay_enable(ctx: &Ctx, names: &[String], p: &mut dyn Prompter) -> 
 }
 
 pub fn cmd_overlay_disable(ctx: &Ctx, names: &[String], remove: bool, p: &mut dyn Prompter) -> Result<i32> {
+    check_repo_names(names)?;
     let verb = if remove { "remove" } else { "disable" };
     if !dry_run() {
         require_root(ctx.euid, "overlay disable", &format!("overlay disable {}{}", if remove { "--remove " } else { "" }, names.join(" ")))?;

@@ -470,6 +470,9 @@ pub fn safe_flags(cp: &str) -> (Change, String) {
 
 /// Writes env files that do not exist yet (never overwrites a file port did not create).
 pub fn write_env_file(portage_dir: &Path, cp: &str, body: &str) -> std::io::Result<PathBuf> {
+    if !cp.contains('/') || crate::resolver::validate_query(cp).is_err() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("'{cp}' is not category/package")));
+    }
     let p = portage_dir.join("env").join(env_file_name(cp));
     if let Ok(t) = std::fs::read_to_string(&p) {
         if !t.starts_with(ENV_HEADER) {

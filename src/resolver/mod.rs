@@ -1,6 +1,8 @@
 pub mod eix;
 pub mod matching;
 pub mod selection;
+pub mod validate;
+pub use validate::validate_query;
 
 use crate::backend::eix::Candidate;
 use crate::backend::vdb::{self, InstalledPkg};
@@ -150,17 +152,22 @@ pub fn resolve_all(
     p: &mut dyn Prompter,
 ) -> Result<Vec<String>, PortError> {
     let mut atoms: Vec<String> = Vec::new();
-    let push = |a: String, atoms: &mut Vec<String>| {
+    // also checks what eix or the vdb returned before it is used
+    let push = |a: String, atoms: &mut Vec<String>| -> Result<(), PortError> {
+        validate_query(&a)?;
         if !atoms.contains(&a) {
             atoms.push(a);
         }
+        Ok(())
     };
     for q in queries {
         let mut query = q.clone();
         loop {
+            // nothing that is not Portage's own syntax reaches emerge, a config file or a path
+            validate_query(&query)?;
             match resolve_query(src, installed, &query, opts)? {
                 Resolution::Passthrough(a) => {
-                    push(a, &mut atoms);
+                    push(a, &mut atoms)?;
                     break;
                 }
                 Resolution::Resolved(c, kind) => {
@@ -170,7 +177,7 @@ pub fn resolve_all(
                         _ => "name match".to_string(),
                     };
                     p.say(&format!("Resolved '{query}' -> {} ({how})", c.atom()));
-                    push(c.atom(), &mut atoms);
+                    push(c.atom(), &mut atoms)?;
                     break;
                 }
                 Resolution::Ambiguous(r) => {
@@ -178,7 +185,7 @@ pub fn resolve_all(
                     match choose(p, &query, &cands).map_err(|e| PortError::Selection(e.to_string()))? {
                         Selection::Chosen(list) => {
                             for c in list {
-                                push(c.atom(), &mut atoms);
+                                push(c.atom(), &mut atoms)?;
                             }
                             break;
                         }

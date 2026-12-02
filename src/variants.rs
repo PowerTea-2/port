@@ -395,6 +395,24 @@ fn tree_bytes(d: &Path) -> u64 {
     n
 }
 
+/// `chmod -R a+rX` without running chmod: readable files, searchable directories, executables kept
+/// executable. Symlinks are left alone.
+fn open_for_reading(d: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(m) = std::fs::symlink_metadata(d) else { return };
+    if m.file_type().is_symlink() {
+        return;
+    }
+    let mode = m.permissions().mode();
+    let add = if m.is_dir() || mode & 0o111 != 0 { 0o555 } else { 0o444 };
+    let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode | add));
+    if m.is_dir() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            open_for_reading(&e.path());
+        }
+    }
+}
+
 const BIN_DIRS: [&str; 4] = ["usr/bin", "bin", "usr/sbin", "sbin"];
 
 /// The program to time: the one named like the package, else the first in the bin directories.
@@ -443,7 +461,7 @@ pub fn time_runs(argv: &[String], env: &[(String, String)], runs: usize) -> Resu
         }
         // SAFETY: geteuid has no preconditions.
         if let (Some(u), 0) = (as_user, unsafe { libc::geteuid() }) {
-            c.uid(u).gid(u);
+            c.uid(u).gid(crate::runner::permissions::primary_gid(u).unwrap_or(u));
         }
         let t0 = std::time::Instant::now();
         let child = c.spawn().map_err(|e| format!("cannot run {}: {e}", argv[0]))?;
@@ -510,7 +528,7 @@ pub fn measure(ctx: &Ctx, cp: &str, after: &After) -> Result<Vec<Measured>> {
             continue;
         }
         // the unprivileged user must be able to read and run the unpacked files
-        let _ = std::process::Command::new("chmod").args(["-R", "a+rX"]).arg(&work).status();
+        open_for_reading(&work);
         m.installed_bytes = tree_bytes(&dest);
         let argv = match &after.bench_cmd {
             Some(c) => resolve_cmd(&dest, c),

@@ -401,7 +401,8 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
             }
             BuildFailure::FlagsOrLto => {
                 d = d.detail("The compiler rejected your optimisation flags or LTO for this package.");
-                if !cp.is_empty() {
+                // the name becomes a file under /etc/portage/env: only Portage's own syntax
+                if cp.contains('/') && crate::resolver::validate_query(&cp).is_ok() {
                     d.retries.push(Retry::SafeFlags(cp.clone()));
                 }
             }

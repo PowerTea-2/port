@@ -30,3 +30,14 @@ mod tests {
         assert!(m.contains("root"));
     }
 }
+
+/// The primary group of `uid` from the passwd database.
+pub fn primary_gid(uid: u32) -> Option<u32> {
+    // SAFETY: getpwuid returns a pointer to static storage or null; read immediately.
+    let pw = unsafe { libc::getpwuid(uid) };
+    if pw.is_null() {
+        return None;
+    }
+    // SAFETY: pw is non-null.
+    Some(unsafe { (*pw).pw_gid })
+}

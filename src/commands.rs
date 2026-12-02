@@ -845,6 +845,7 @@ pub fn cmd_search(ctx: &Ctx, a: &SearchArgs) -> Result<i32> {
 }
 
 pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
+    crate::resolver::validate_query(&a.package)?;
     let installed = vdb::scan(&ctx.cfg.paths.vdb);
     let atom = if is_atom(&a.package) {
         a.package.clone()
@@ -1793,6 +1794,7 @@ fn pick_one<T: Clone>(p: &mut dyn Prompter, title: &str, labels: &[String], item
 
 /// Finds exactly one installed instance (version + slot + repo); never picks arbitrarily.
 pub fn select_target(ctx: &Ctx, installed: &[vdb::InstalledPkg], query: &str, p: &mut dyn Prompter) -> Result<rebuild::Target> {
+    crate::resolver::validate_query(query)?;
     let mut q = rebuild::parse_query(query);
     if !is_atom(query) {
         let opts = ResolverOptions::from_config(&ctx.cfg.resolver);

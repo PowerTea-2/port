@@ -44,6 +44,20 @@ pub fn diffstat(text: &str) -> (usize, usize) {
     (add, del)
 }
 
+/// The patch directory, only when it stays inside /etc/portage/patches (checked component by
+/// component: no `..`, no absolute parts, exactly category/name below it).
+pub fn contained_patch_dir(portage_dir: &Path, cp: &str, version: Option<&str>) -> Result<PathBuf, PortError> {
+    use std::path::Component;
+    let base = portage_dir.join("patches");
+    let d = patch_dir(portage_dir, cp, version);
+    let rel = d.strip_prefix(&base).map_err(|_| PortError::Precondition(format!("'{cp}' leads outside {}", base.display())))?;
+    let parts: Vec<Component> = rel.components().collect();
+    if parts.len() != 2 || !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(PortError::Precondition(format!("'{cp}' does not name category/package below {}", base.display())));
+    }
+    Ok(d)
+}
+
 /// /etc/portage/patches/<cat>/<pn>[-<version>]
 pub fn patch_dir(portage_dir: &Path, cp: &str, version: Option<&str>) -> PathBuf {
     let base = portage_dir.join("patches").join(cp);
@@ -64,16 +78,50 @@ pub fn next_name(dir: &Path, source: &Path) -> String {
     (used + 1..).map(|n| format!("{n:02}-{stem}.patch")).find(|n| !dir.join(n).exists()).unwrap_or_else(|| format!("99-{stem}.patch"))
 }
 
+/// Reads the patch with the rights of the person who ran `sudo port`, so root's rights never expose
+/// a file that person could not read. The kernel decides: `cat` runs as that user (primary group,
+/// no supplementary groups); without sudo the file is read directly.
+pub fn read_as_invoking_user(ctx: &Ctx, file: &Path) -> Result<String, PortError> {
+    let too_big = || PortError::Precondition(format!("{} is larger than 2 MiB; that is not a patch port will place", file.display()));
+    let user = if ctx.euid == 0 { crate::notify::invoking_uid(std::env::var("SUDO_UID").ok().as_deref()) } else { None };
+    let bytes = match user {
+        None => {
+            let meta = std::fs::metadata(file).map_err(|e| PortError::Precondition(format!("{}: {e}", file.display())))?;
+            if meta.len() > MAX_BYTES {
+                return Err(too_big());
+            }
+            std::fs::read(file).map_err(|e| PortError::Precondition(format!("{}: {e}", file.display())))?
+        }
+        Some(uid) => {
+            use std::os::unix::process::CommandExt;
+            let gid = crate::runner::permissions::primary_gid(uid).unwrap_or(uid);
+            let cat = ctx.exec.which("cat").ok_or_else(|| PortError::Precondition("cat not found in the system directories".into()))?;
+            let out = std::process::Command::new(cat)
+                .arg("--")
+                .arg(file)
+                .uid(uid)
+                .gid(gid)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| PortError::Precondition(format!("reading {}: {e}", file.display())))?;
+            if !out.status.success() {
+                return Err(PortError::Precondition(format!("{}: you cannot read this file ({})", file.display(), String::from_utf8_lossy(&out.stderr).trim())));
+            }
+            if out.stdout.len() as u64 > MAX_BYTES {
+                return Err(too_big());
+            }
+            out.stdout
+        }
+    };
+    String::from_utf8(bytes).map_err(|_| PortError::Precondition(format!("{} is not text; a patch must be text", file.display())))
+}
+
 fn record(ctx: &Ctx, cmd: &str, detail: &str, code: i32) {
     crate::maint::record(ctx, cmd, detail, code);
 }
 
 pub fn cmd_patch_add(ctx: &Ctx, package: &str, file: &Path, this_version: bool, p: &mut dyn Prompter) -> Result<i32> {
-    let meta = std::fs::metadata(file).map_err(|e| PortError::Precondition(format!("{}: {e}", file.display())))?;
-    if meta.len() > MAX_BYTES {
-        return Err(PortError::Precondition(format!("{} is larger than 2 MiB; that is not a patch port will place", file.display())).into());
-    }
-    let text = std::fs::read_to_string(file).map_err(|e| PortError::Precondition(format!("{}: {e} (a patch must be text)", file.display())))?;
+    let text = read_as_invoking_user(ctx, file)?;
     if !is_unified_diff(&text) {
         let why = if text.trim().is_empty() || !text.lines().any(|l| l.starts_with("--- ")) { "contains no changes (an empty diff?)" } else { "is not a unified diff (expected ---, +++ and @@ lines)" };
         return Err(PortError::Precondition(format!("{} {why}", file.display())).into());
@@ -88,7 +136,7 @@ pub fn cmd_patch_add(ctx: &Ctx, package: &str, file: &Path, this_version: bool, 
         None
     };
     let pd = portage_dir(ctx);
-    let dir = patch_dir(&pd, &cp, version.as_deref());
+    let dir = contained_patch_dir(&pd, &cp, version.as_deref())?;
     // the same patch already placed?
     if let Some(existing) = std::fs::read_dir(&dir).into_iter().flatten().flatten().find(|e| std::fs::read_to_string(e.path()).map_or(false, |t| t.ends_with(&text))) {
         println!("This patch is already in place: {}", existing.path().display());
@@ -257,5 +305,10 @@ mod tests {
         assert_eq!(next_name(d.path(), Path::new("/tmp/fix gcc16.diff")), "01-fix-gcc16.patch");
         std::fs::write(d.path().join("01-fix-gcc16.patch"), "x").unwrap();
         assert_eq!(next_name(d.path(), Path::new("other.patch")), "02-other.patch");
+        assert!(contained_patch_dir(pd, "app-editors/vim", None).is_ok());
+        assert!(contained_patch_dir(pd, "app-editors/vim", Some("9.1")).is_ok());
+        for bad in ["../../../../tmp/evil", "/tmp/x", "a/../../b", "vim", "a/b/c"] {
+            assert!(contained_patch_dir(pd, bad, None).is_err(), "{bad}");
+        }
     }
 }
