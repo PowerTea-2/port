@@ -17,6 +17,24 @@ AMD Ryzen 5 5500 (12 threads), Portage 3.0.83. Every run is kept in `docs/perf-r
 `port check` at 3.5 ms is the cached case (nothing changed). After an install or a news item, it runs
 `glsa-check` / `eselect news` again (~3.3 s, in parallel), once.
 
+## Review pass (2026-12-02): native reads
+
+Synthetic vdb of 1,201 packages (≈81 `CONTENTS` lines, 8 dependencies each, 48 MB), release build,
+mean of 10 runs, in the dev container:
+
+| Command | Before | After | Syscalls before → after | What changed |
+| :--- | ---: | ---: | ---: | :--- |
+| `port world` | 29 ms | 18 ms | 15,868 → 13,476 | only `BUILD_TIME` read (not every recorded flag), index by category/name, buffered output |
+| `port why sys-libs/zlib` | 32 ms | 23 ms | 30,787 → 16,326 | names from directory entries (no SLOT/repository reads), buffered output |
+| `port info --rdeps` | 33 ms | 23 ms | 32,303 → 16,638 | same |
+| `port info --files` | 14 ms | 6 ms | 13,991 → 720 | same |
+| `port belongs` | 16 ms | 13 ms | 7,602 → 6,401 | no stat per package (type from the directory listing) |
+
+Also: `port install` walks the vdb once instead of twice; `port use` for a package that is not installed
+runs the eix lookup and `portageq USE` (~170 ms) at the same time; `port search` reads only names and
+versions from the vdb. Tried and dropped: listing each package directory before opening `*DEPEND` files
+costs as many syscalls as the failed opens it saves.
+
 ## Not in port's hands
 
 - `emerge --pretend @world`: 13.1 s of Portage dependency calculation. port no longer repeats it for an

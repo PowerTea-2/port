@@ -70,6 +70,26 @@ pub fn read_var(pkg_dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(pkg_dir.join(name)).ok().map(|t| t.trim().to_string())
 }
 
+/// Installed packages from directory names only (category, name, version): no file inside is
+/// read, so slot and repository are empty. For lookups that need names and versions only.
+pub fn scan_names(vdb: &Path) -> Vec<InstalledPkg> {
+    let mut out: Vec<InstalledPkg> = instances(vdb)
+        .into_iter()
+        .filter_map(|(cpv, _)| {
+            let (cat, pf) = cpv.split_once('/')?;
+            let (name, version) = split_pf(pf)?;
+            Some(InstalledPkg { category: cat.to_string(), name, version, slot: String::new(), repo: String::new() })
+        })
+        .collect();
+    out.sort_by(|a, b| a.atom().cmp(&b.atom()).then(a.version.cmp(&b.version)));
+    out
+}
+
+/// `BUILD_TIME` of an installed package (one small read).
+pub fn build_time(pkg_dir: &Path) -> Option<u64> {
+    read_var(pkg_dir, "BUILD_TIME").and_then(|t| t.parse().ok())
+}
+
 /// Directory of every installed instance, `(cpv, dir)`, without reading any file inside.
 pub fn instances(vdb: &Path) -> Vec<(String, std::path::PathBuf)> {
     let mut out = Vec::new();
@@ -80,7 +100,8 @@ pub fn instances(vdb: &Path) -> Vec<(String, std::path::PathBuf)> {
         }
         for p in std::fs::read_dir(cat.path()).into_iter().flatten().flatten() {
             let pf = p.file_name().to_string_lossy().into_owned();
-            if pf.starts_with('.') || pf.starts_with("-MERGING-") || !p.path().is_dir() {
+            // file_type comes from the directory listing itself: no stat per package
+            if pf.starts_with('.') || pf.starts_with("-MERGING-") || !p.file_type().map_or(false, |t| t.is_dir()) {
                 continue;
             }
             out.push((format!("{c}/{pf}"), p.path()));

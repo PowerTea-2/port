@@ -392,31 +392,43 @@ pub fn flags_of(ctx: &Ctx, cp: &str) -> Result<(Vec<Flag>, bool)> {
         .filter(|(cpv, _)| cpv.split_once('/').and_then(|(c, pf)| vdb::split_pf(pf).map(|(n, _)| format!("{c}/{n}"))).as_deref() == Some(cp))
         .map(|(_, d)| d)
         .collect();
-    let (iuse, on): (Vec<String>, Option<Vec<String>>) = match inst.last() {
+    #[allow(clippy::type_complexity)]
+    let (iuse, on, global_use): (Vec<String>, Option<Vec<String>>, Option<Vec<String>>) = match inst.last() {
         Some(d) => (
             vdb::read_var(d, "IUSE").unwrap_or_default().split_whitespace().map(String::from).collect(),
             Some(vdb::read_var(d, "USE").unwrap_or_default().split_whitespace().map(String::from).collect()),
+            None,
         ),
         None => {
             if ctx.exec.which("eix").is_none() {
                 return Err(PortError::Precondition(format!("{cp} is not installed, and app-portage/eix is needed to read its USE flags")).into());
             }
             use crate::resolver::{PackageSource, SearchMode};
-            let c = crate::resolver::eix::EixSource { exec: &ctx.exec }.search(cp, SearchMode::Atom)?;
+            use crate::scheduler::{run_all, Class, Job};
+            // The eix lookup and the global USE (portageq, ~170 ms of Python start-up) run together.
+            enum Got {
+                Eix(Result<Vec<crate::backend::eix::Candidate>, PortError>),
+                Use(Option<Vec<String>>),
+            }
+            let mut got = run_all(vec![
+                Job::new("eix", Class::ReadOnly, || Got::Eix(crate::resolver::eix::EixSource { exec: &ctx.exec }.search(cp, SearchMode::Atom))),
+                Job::new("portageq USE", Class::ReadOnly, || {
+                    Got::Use(crate::backend::portageq::envvars(&ctx.exec, &["USE"]).ok().and_then(|m| m.get("USE").map(|u| u.split_whitespace().map(String::from).collect())))
+                }),
+            ])
+            .into_iter();
+            let (Some(Got::Eix(c)), Some(Got::Use(g))) = (got.next(), got.next()) else {
+                return Err(PortError::Precondition("internal: lookups out of order".into()).into());
+            };
+            let c = c?;
             let v = c.iter().find(|c| c.atom() == cp).and_then(|c| c.best_version().cloned()).ok_or_else(|| PortError::NoMatch(cp.to_string()))?;
-            (v.iuse, None)
+            (v.iuse, None, g)
         }
     };
     let roots = autounmask::repo_roots(&portage_dir(ctx), &ctx.cfg.paths.repos_dir);
     let local: Vec<(String, String)> = roots.iter().filter_map(|r| std::fs::read_to_string(r.join(cp).join("metadata.xml")).ok()).flat_map(|x| local_flag_descriptions(&x)).collect();
     let global = roots.iter().filter_map(|r| std::fs::read_to_string(r.join("profiles/use.desc")).ok()).collect::<Vec<_>>().join("\n");
     let configured = configured_flags(&portage_dir(ctx), cp);
-    // Global USE (profile + make.conf), only needed when there is no installed build to read.
-    let global_use: Option<Vec<String>> = if on.is_none() {
-        crate::backend::portageq::envvars(&ctx.exec, &["USE"]).ok().and_then(|m| m.get("USE").map(|u| u.split_whitespace().map(String::from).collect()))
-    } else {
-        None
-    };
     let mut flags: Vec<Flag> = iuse
         .iter()
         .map(|f| {
@@ -500,6 +512,8 @@ pub fn cmd_use(ctx: &Ctx, package: &str, changes: &[String], force: bool, p: &mu
             if installed { " (as in the installed build)" } else if approx { " (not installed: what a build would use now)" } else { " (not installed: ebuild defaults only)" }
         );
         println!("  {:<6} {:<28} {:<8} {}", if installed { "now" } else { "would" }, "flag", "set by you", "description");
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
         for f in &flags {
             let state = match (f.installed_on, f.would_on) {
                 (Some(true), _) | (None, Some(true)) => "+",
@@ -512,8 +526,10 @@ pub fn cmd_use(ctx: &Ctx, package: &str, changes: &[String], force: bool, p: &mu
                 Some(false) => "-",
                 None => "",
             };
-            println!("  {state:<6} {:<28} {conf:<8} {}", f.name, f.description);
+            writeln!(out, "  {state:<6} {:<28} {conf:<8} {}", f.name, f.description)?;
         }
+        out.flush()?;
+        drop(out);
         if approx {
             println!("\n  'would' combines the ebuild defaults, your global USE and package.use; profile-forced or masked flags are not shown. `emerge -pv {cp}` is exact.");
         }
