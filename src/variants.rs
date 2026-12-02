@@ -440,6 +440,7 @@ fn lib_path(root: &Path) -> String {
     ["usr/lib64", "usr/lib", "lib64", "lib"].iter().map(|d| root.join(d)).filter(|d| d.is_dir()).map(|d| d.display().to_string()).collect::<Vec<_>>().join(":")
 }
 
+#[derive(Debug)]
 pub struct RunStats {
     pub wall_ms: Vec<f64>,
     pub cpu_ms: Vec<f64>,
