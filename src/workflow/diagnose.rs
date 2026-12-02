@@ -409,7 +409,8 @@ pub fn analyze(lines: &[String], args: &[String]) -> Vec<Diagnosis> {
                 d = d
                     .next("Look at the end of the build log for the first \"error:\" line.")
                     .next(format!("Search the Gentoo bug tracker for it:  https://bugs.gentoo.org/buglist.cgi?quicksearch={cp}"))
-                    .next("Collect the details for a bug report:  port doctor --report");
+                    .next("Collect the details for a bug report:  port doctor --report")
+                    .next(format!("If you have a fix (bug tracker, upstream), place it for the next build:  sudo port patch add {cp} fix.patch"));
                 if building && !make_jobs_tried {
                     d.retries.push(Retry::Jobs1);
                 }

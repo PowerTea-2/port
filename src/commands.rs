@@ -432,6 +432,16 @@ pub(crate) fn record_added(ctx: &Ctx, written: &[(std::path::PathBuf, String)], 
     ids
 }
 
+/// Records the build result for journal entry `id`.
+pub fn journal_result(ctx: &Ctx, id: u64, code: i32) {
+    journal_event(ctx, id, "result", |e| e.result = if code == 0 { "success".into() } else { "failed".into() });
+}
+
+/// Marks journal entry `id` as removed.
+pub fn journal_removed_id(ctx: &Ctx, id: u64, reason: &str) {
+    journal_event(ctx, id, "removed", |e| e.reason = reason.into());
+}
+
 fn journal_event(ctx: &Ctx, id: u64, event: &str, f: impl FnOnce(&mut config_journal::Event)) {
     let mut e = config_journal::Event { ts: now_secs(), id, event: event.into(), ..Default::default() };
     f(&mut e);
@@ -1360,6 +1370,30 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         },
         Some(Command::Use { package, changes, force }) => crate::maint::cmd_use(ctx, &package, &changes, force, &mut p),
         Some(Command::Cpuflags) => crate::maint::cmd_cpuflags(ctx),
+        Some(Command::Patch { action }) => match action {
+            crate::cli::PatchAction::Add { package, file, this_version } => crate::patches::cmd_patch_add(ctx, &package, &file, this_version, &mut p),
+            crate::cli::PatchAction::List => crate::patches::cmd_patch_list(ctx),
+            crate::cli::PatchAction::Remove { target } => crate::patches::cmd_patch_remove(ctx, &target, &mut p),
+        },
+        Some(Command::Variant(v)) => match v.action {
+            Some(crate::cli::VariantAction::List) => crate::variants::cmd_list(ctx),
+            Some(crate::cli::VariantAction::Pick { package, name }) => crate::variants::cmd_pick(ctx, &package, &name, &mut p),
+            Some(crate::cli::VariantAction::Drop { package, name }) => crate::variants::cmd_drop(ctx, &package, name.as_deref(), &mut p),
+            None => {
+                let pkg = v.package.ok_or_else(|| PortError::Selection("give a package: port variant <pkg> --a '<flags>' --b '<flags>'".into()))?;
+                let specs = vec![
+                    (v.a_name, v.a.unwrap_or_default(), v.a_use.unwrap_or_default()),
+                    (v.b_name, v.b.unwrap_or_default(), v.b_use.unwrap_or_default()),
+                ];
+                if specs[0].0 == specs[1].0 {
+                    return Err(PortError::Selection("the two variants need different names".into()).into());
+                }
+                if specs.iter().all(|(_, f, u)| f.is_empty() && u.is_empty()) {
+                    return Err(PortError::Selection("give flags for at least one variant: --a '<flags>' and/or --b '<flags>' (or --a-use/--b-use)".into()).into());
+                }
+                crate::variants::cmd_build(ctx, &pkg, &specs, &mut p)
+            }
+        },
     }
 }
 
@@ -1491,7 +1525,8 @@ fn autounmask_rows(ctx: &Ctx) -> (Vec<Row>, Vec<config_journal::Entry>) {
             rows.push((f.clone(), e, rec));
         }
     }
-    let gone: Vec<config_journal::Entry> = journal.into_iter().filter(|j| !rows.iter().any(|(f, e, _)| *f == j.file && *e == j.entry)).collect();
+    // user patches are journaled too but are files, not block lines: `port patch list` shows them
+    let gone: Vec<config_journal::Entry> = journal.into_iter().filter(|j| j.kind != "patch" && !rows.iter().any(|(f, e, _)| *f == j.file && *e == j.entry)).collect();
     (rows, gone)
 }
 

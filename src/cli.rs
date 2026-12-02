@@ -138,6 +138,13 @@ pub enum Command {
     },
     /// Suggested CPU_FLAGS_* for this CPU (cpuid2cpuflags); never edits a file
     Cpuflags,
+    /// Place a fix you have (unified diff) in /etc/portage/patches for the next build; list; remove
+    Patch {
+        #[command(subcommand)]
+        action: PatchAction,
+    },
+    /// Build a package twice with two flag sets as binary packages, then pick one (and swap later)
+    Variant(VariantArgs),
     /// Read-only diagnostics
     Debug {
         #[command(subcommand)]
@@ -339,6 +346,59 @@ pub enum AutounmaskAction {
     },
     /// Remove entries whose version is gone from every repository and is not installed
     Tidy,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum PatchAction {
+    /// Show the patch, then (after confirmation) place it for the package's next build
+    Add {
+        package: String,
+        file: PathBuf,
+        /// Only for the installed version (patches/<cat>/<pn>-<version>/)
+        #[arg(long)]
+        this_version: bool,
+    },
+    /// Patches port placed, and other files under /etc/portage/patches
+    List,
+    /// Remove a patch port placed: number from `patch list`, its file, or category/package
+    Remove { target: String },
+}
+
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct VariantArgs {
+    #[command(subcommand)]
+    pub action: Option<VariantAction>,
+    /// Installed package to build variants of
+    pub package: Option<String>,
+    /// Flags appended to CFLAGS/CXXFLAGS for variant a (quote them: --a '-O3 -march=native')
+    #[arg(long = "a", allow_hyphen_values = true, value_name = "FLAGS")]
+    pub a: Option<String>,
+    /// Flags appended to CFLAGS/CXXFLAGS for variant b
+    #[arg(long = "b", allow_hyphen_values = true, value_name = "FLAGS")]
+    pub b: Option<String>,
+    /// USE changes for variant a (e.g. '-X lto')
+    #[arg(long, allow_hyphen_values = true, value_name = "USE")]
+    pub a_use: Option<String>,
+    /// USE changes for variant b
+    #[arg(long, allow_hyphen_values = true, value_name = "USE")]
+    pub b_use: Option<String>,
+    /// Name of variant a
+    #[arg(long, default_value = "a")]
+    pub a_name: String,
+    /// Name of variant b
+    #[arg(long, default_value = "b")]
+    pub b_name: String,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum VariantAction {
+    /// Built variants, their flags and size; * marks the installed one
+    List,
+    /// Install one variant from its binary package (also to swap)
+    Pick { package: String, name: String },
+    /// Delete the variants that are not installed (or one by name)
+    Drop { package: String, name: Option<String> },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]

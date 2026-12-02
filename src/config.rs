@@ -245,6 +245,8 @@ pub struct PathsConfig {
     pub world_file: PathBuf,
     /// Portage's resume list (`emerge --resume`), JSON.
     pub mtimedb: PathBuf,
+    /// Binary packages of `port variant` builds, one PKGDIR per variant.
+    pub variants_dir: PathBuf,
     pub distdir: PathBuf,
     pub pkgdir: PathBuf,
     pub log_dir: PathBuf,
@@ -267,6 +269,7 @@ impl Default for PathsConfig {
             preserved_libs_registry: "/var/lib/portage/preserved_libs_registry".into(),
             world_file: "/var/lib/portage/world".into(),
             mtimedb: "/var/cache/edb/mtimedb".into(),
+            variants_dir: "/var/cache/port/variants".into(),
             distdir: "/var/cache/distfiles".into(),
             pkgdir: "/var/cache/binpkgs".into(),
             log_dir: "/var/log/portage".into(),
@@ -506,6 +509,7 @@ impl Config {
             ("paths.preserved_libs_registry", &p.preserved_libs_registry),
             ("paths.world_file", &p.world_file),
             ("paths.mtimedb", &p.mtimedb),
+            ("paths.variants_dir", &p.variants_dir),
             ("paths.distdir", &p.distdir),
             ("paths.pkgdir", &p.pkgdir),
             ("paths.log_dir", &p.log_dir),

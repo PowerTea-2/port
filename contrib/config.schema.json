@@ -201,6 +201,11 @@
           "description": "default: /var/lib/port as root, $XDG_STATE_HOME/port otherwise",
           "type": "string"
         },
+        "variants_dir": {
+          "default": "/var/cache/port/variants",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
         "vdb": {
           "default": "/var/db/pkg",
           "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",

@@ -270,8 +270,8 @@ resolver, resident daemon, binhost server, config merger or package database.
 ## Root requirements
 | Command | Needs root |
 | :--- | :--- |
-| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes | yes: `sudo port rebuild nvim` |
-| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags` | no |
+| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes, `patch add/remove`, `variant` (build/pick/drop) | yes: `sudo port rebuild nvim` |
+| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags`, `patch list`, `variant list` | no |
 
 Commands that need root fail before spawning `emerge`, with the exact `sudo port ...` line to run.
 
@@ -400,8 +400,25 @@ memory, disk full, compiler flags or LTO, or other. Tier 1 recovery, one keypres
   a marked block, journaled; `sudo port autounmask revert <N>` removes both;
 - free-space and RAM hints from the log.
 
-Unknown failures show the log path and suggest `port doctor --report`. Nothing modifies sources or
-applies patches.
+Unknown failures show the log path and suggest `port doctor --report`, and how to place a fix you have
+(Tier 2, below). port never writes a patch itself, never modifies sources and never applies anything
+silently.
+
+**Tier 2: a fix you have** (from the bug tracker or upstream):
+
+```bash
+sudo port patch add app-editors/vim fix-gcc16.patch   # shows it, asks, places it
+sudo port patch add vim fix.patch --this-version      # only for the installed version
+port patch list                                       # port's patches and your own files there
+sudo port patch remove 7                              # by number, file or category/package
+```
+
+`patch add` accepts only a unified diff, shows the files it touches, the line counts and the diff itself,
+and only after you confirm writes it to `/etc/portage/patches/<cat>/<pn>[-<version>]/NN-name.patch`, where
+Portage applies it at the next build (`eapply_user`, EAPI 6+). Nothing changes until then, and the build
+fails if the patch does not apply. Each placed patch is journaled (number, package, file, build result) and
+starts with a `# added by port` header; `patch remove` deletes only such files, never your own patches. It
+offers to rebuild the package right away.
 
 Other recognised cases: package not found (search, sync, overlay hint), binary-only mode without a
 binary, every version masked (EAPI too new → update Portage first; profile masks), REQUIRED_USE (with a
@@ -449,6 +466,30 @@ Every one of these previews with `--dry-run`, and records what it did in the act
 
 Resolution retries (`--backtrack`, `--complete-graph`, `--verbose-conflicts`, `--exclude`) are offered after a
 failed install or update; see "When Portage fails".
+
+## Variant builds
+Build the installed version of a package twice with different flags, keep both as binary packages, and
+install the one you want (and swap later). Portage cannot hold two installs of one version and slot, so the
+variants live in separate PKGDIRs under `/var/cache/port/variants/<cat>/<pn>/<name>/` (`[paths]
+variants_dir`).
+
+```bash
+sudo port variant vim --a '-O3 -march=native' --b '-Os' --b-use '-X'   # build both (names: a, b)
+sudo port variant mesa --a-name lto --a '-flto' --b-name plain --b ''  # custom names
+port variant list                                                      # flags, size, * = installed
+sudo port variant pick vim a                                           # install a; again with b to swap
+sudo port variant drop vim                                             # delete the ones not installed
+```
+
+- Flags are appended to the package's effective CFLAGS/CXXFLAGS (the same mechanism as `port rebuild`);
+  `--a-use`/`--b-use` put USE changes in the build's environment. Nothing under /etc/portage changes.
+- Builds run `emerge --buildpkgonly --oneshot --nodeps --usepkg=n --getbinpkg=n =cat/pkg-ver` with that
+  variant's `PKGDIR`; dependencies must already be installed. Picking runs `emerge --oneshot --nodeps
+  --usepkgonly` from it.
+- Before starting, port shows both flag sets, the time from your own build history (two builds) and the
+  disk needed (twice the installed size at most), and asks.
+- `drop` without a name removes every variant except the installed one; with a name, that one. The
+  installed package is never removed. Everything is in the action journal (`port history`).
 
 ## Bug reports
 `port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,
