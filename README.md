@@ -5,7 +5,17 @@ replaces Portage's resolver: Portage still resolves, builds, merges and removes.
 adds package discovery (via `eix`), sequenced workflows, a compact installation UI and
 safe defaults.
 
-## Build and install
+## Contents
+
+- [Install](#install): Build and install
+- [Everyday use](#everyday-use): Usage, Menus, Already-installed packages, Masks and autounmask, When Portage fails: explanations and retries, Quiet sync and eix refresh, Maintenance commands, History, More commands, Bug reports, Machine-readable output and schema, Notifications and milestones
+- [Advanced](#advanced): Choosing flags for rebuild, Rebuild with temporary flags, Rebuild fallback, Verifying a rebuild, Variant builds, Binary packages, port tune (advisory), Safer emerge usage
+- [Safety](#safety): Security model under sudo, Elevation from the dashboard, Root requirements, Signals and the terminal, Safety, Non-goals
+- [Configuration](#configuration): Configuration
+- [Performance](#performance): Performance, Start-up speed, Preflight (read-only startup checks), port check speed
+- [Development](#development): Development, Tests that need a terminal, Verification status
+
+## Install
 
 ```bash
 cargo build --release                                   # port + portui (portable)
@@ -38,7 +48,9 @@ program at once; the panic hook still restores the terminal, and background chec
 "unavailable" instead of panicking).
 Minimum Rust: 1.75.
 
-## Usage
+## Everyday use
+
+### Usage
 
 ```bash
 port                          # numbered menu (help when not on a terminal)
@@ -76,7 +88,7 @@ A failing Portage child keeps its own status; codes `port` itself returns:
 (Earlier versions used 77 for root-required and 130 for cancel.) `portui` has a name no other tool
 uses, so it also helps where another `port` is on `PATH`.
 
-### Package resolution
+#### Package resolution
 Atoms (`cat/pkg`, `=cat/pkg-1.0`, `@set`) go to Portage untouched. Plain names go through
 `eix --xml` (substring, then `-f`), are ranked (exact > prefix > substring > fuzzy)
 and auto-selected only when unambiguous: one exact name, or one confident lone match. Everything
@@ -85,7 +97,7 @@ Without eix, atoms still work and `port` says fuzzy resolution needs `app-portag
 A stale/missing eix index (a repo synced after the index was built) triggers a warning.
 Masks, keywords and USE are only changed through the reviewed autounmask flow below.
 
-### Compact installation screen
+#### Compact installation screen
 World updates, installs and preserved rebuilds run emerge (with `--ask` kept, and
 `--quiet-build=y`) inside a PTY. The screen shows the current package, completed/total
 packages, stage (read from Portage's `>>>` markers and the package's `build.log`), elapsed time
@@ -97,254 +109,29 @@ path are shown and the exit code is preserved. Without a TTY, with `--no-tui`, o
 cannot start, a transparent PTY relay is used. Raw session logs are kept in
 `~/.local/state/port/sessions/`.
 
-### Dashboard (`portui`)
+#### Dashboard (`portui`)
 Numbered actions; `1,2,3` queues them in order, shows an editable plan (`x` remove,
 `K`/`J` reorder), then runs them with the same code as the CLI.
 
-## Security model under `sudo`
-- Root resolves `emerge`, `eix`, `portageq`, `equery`, ... only from `/usr/sbin:/usr/bin:/sbin:/bin`
-  (never `$PATH`), and children of a root `port` get that fixed `PATH`. There is no binary-override
-  variable; fake-tool shims exist only with the `test-shims` cargo feature (tests).
-- Config: `/etc/port/config.toml` (root-owned, trusted) is overlaid by the invoking user's
-  `~/.config/port/config.toml` (found via passwd for `$SUDO_USER`, or `--config`), which is untrusted:
-  declarative keys only, and every `[paths]` value must be an absolute path under `/etc` or `/var`
-  without `..`. `$PORT_CONFIG` and `$XDG_CONFIG_HOME` are ignored for root.
-- Root state: journal in `/var/lib/port/`, session logs in `/var/log/port/` (separate from
-  `emerge.log`); nothing is written into the invoking user's home. Non-root: `$XDG_STATE_HOME/port/`.
-- No `setuid`, no nested `sudo` from a root process, and no custom Portage lock check (`emerge` reports its
-  own lock failure). The only place `port` names `sudo`/`doas` is dashboard elevation (below).
+### Menus
 
-## `port tune` (advisory)
-Opt-in with `[tuning] collect = true`. While an emerge that `port` launched is merging, a sampler thread
-reads `/proc/loadavg`, `/proc/meminfo` and `/proc/pressure/*` (1 s for the first 60 s, then 3 s), keeps
-only minima/peaks, and stops when emerge exits; one record per run goes to `tuning.jsonl` in the state
-dir (nothing is written when collection is off). `port tune [--profile fast|balanced|quiet]` prints
-estimates with run count and confidence, withholds numbers below 5 runs, and never edits `make.conf` or
-any other file. Missing PSI or `/proc` files are reported as notes. Heuristics: memory pressure lowers
-jobs (RAM-per-job 1.0/1.5/2.0 GiB for fast/balanced/quiet, capped by cores); consistently idle CPU with no
-memory/IO pressure raises jobs by at most 25%. Package durations come from `emerge.log` only (no `emlop`
-integration). Measured sampler cost: about 22 µs per sample in a debug build (one sample per second).
+Every feature is a `port` subcommand and also reachable from the menus (bare `port`, and `portui`):
 
-## Start-up speed
-The dashboard draws immediately and runs its checks in the background; the status line fills in as results
-arrive (a few hundred ms for most, seconds for `glsa-check` and `eselect news`, which start Python).
-Advisory and news results are cached by what they depend on, not by age (`preflight-glsa.cache`,
-`preflight-news.cache` in the state dir): advisories by the repositories' GLSA directories and the
-installed-package database, news by the news directories and your read/skip state. If nothing changed, no
-command runs. If something did, the old answer is shown at once, labelled "as of HH:MM, refreshing…", and
-replaced when the background check finishes. `PORT_TIMING=1 portui` prints where start-up time goes to
-stderr (process start, terminal ready, first frame, each check with its duration). Switch checks off entirely with `[preflight] enabled = false`.
+| # | Menu | What is behind it |
+| ---: | :--- | :--- |
+| 1–8 | Update, Install, Remove, Search, Inspect, History, Maintenance, Raw emerge | as before |
+| 9 | USE flags of a package | `port use`: show, then optional changes |
+| 10 | Variant builds | `port variant`: wizard, build, compare, keep; also pick/bench/drop |
+| 11 | Overlays | `port overlay`: list, enable, disable, list available |
+| 7 | Maintenance | depclean, preserved rebuild, distfiles (deep), checks, sync, rebuild with flags, resume, fetch first, binpkgs (deep), build logs, CPU flags, patches, autounmask entries, news, bug report, doctor |
 
-## Performance (Phase 1)
-- **Native reads, no subprocess.** `port belongs` reads the vdb's `CONTENTS` files; `port why` and
-  `port info --rdeps/--deps/--uses/--files` read the recorded `*DEPEND`, `USE`/`IUSE` and `CONTENTS` of
-  installed packages. `equery` is used only for packages that are not installed.
-- **emerge.log is read incrementally.** Build-time estimates keep a small index
-  (`emerge-log-durations.json` in the state dir) and parse only what was appended since; a rotated log is
-  read again. Milestones and `port tune` read only the bytes their own run appended.
-- **Batched queries.** Several `portageq envvar` values are read in one `-v` call.
-- **One scheduler for concurrency.** Every command port runs is classed as read-only (queries),
-  snapshot (`emerge --pretend`: read-only, but waits for any writer, as Portage would make it wait for its
-  vdb lock), repository-writing (sync, eix-update, `--regen`) or vdb-writing (merge, unmerge, depclean).
-  Queries run in parallel; repository writes run one at a time in order (eix-update after the sync, never alongside it);
-  writers never overlap. Preflight, `port check`, `port search` and workflow steps all go through it.
-  `[scheduler] read_during_merge = false` also keeps queries out of a running merge.
-- **No repeated `emerge --pretend`.** `port update --pretend` and `port install --pretend` store their
-  result under a key of everything Portage's answer depends on (arguments, relevant environment variables,
-  world file, installed packages, every repository's sync state, all of `/etc/portage`, the binary package
-  index). Asked again with nothing changed, port prints the saved result instantly and says so; any change
-  recalculates. The newest 8 results are kept in `pretend-cache/` in the state dir.
-- **Measuring.** `PORT_TIMING=1` prints start-up marks and, for every external command, its wall time.
-  `contrib/perf.sh` (hyperfine) times the external tools against port's native replacements and writes
-  `docs/perf.md` (each run is kept in `docs/perf-runs/`). Machine-only checks:
-  `sudo contrib/stress-readonly.sh` (queries during a real merge: lock errors?),
-  `sudo contrib/regen-test.sh` (does `emerge --regen` help repositories without a metadata cache?),
-  `contrib/bench-opt.sh` (opt-level 2 against 3). Results and conclusions: `docs/perf.md`.
+### Already-installed packages
 
-## Preflight (read-only startup checks)
-The dashboard and `port check` run a fixed whitelist on worker threads: eix index age, unread news
-(`eselect news count new`), pending `._cfg*` files, free disk space (distfiles and build dir; warns below
-5 GiB), preserved libraries, and open GLSAs (`glsa-check --list affected`). Each task has a timeout
-(`[preflight] timeout_secs`, default 5); anything slow, missing or failing shows as "unavailable" and is
-never turned into a claim. Nothing here writes Portage state or starts emerge. `raw-emerge`,
-`--version`, `--help` and every non-dashboard command run no preflight. Cost measured in a debug build
-with a fake `eselect`: about 6 ms for all six tasks in parallel; with real tools the cost is dominated by
-`eselect`/`glsa-check` start-up (not benchmarked here).
+`port install` adds `--noreplace` (`[install] noreplace`, default on): a package that is already installed
+is added to @world and not rebuilt, and `port` says so. `--reinstall` rebuilds anyway.
 
-## Elevation from the dashboard
-Start `portui` (or bare `port` for the plain menu) as your normal user. Queue actions as usual; actions that change the system are marked `[sudo]` on
-the plan screen. Press Enter and `port` re-runs the queue through `sudo` on the same terminal: sudo asks for
-your password itself (`port` never sees, stores or forwards it), the actions run as root, and you are back
-in the dashboard afterwards. sudo's own timestamp means you are asked once every few minutes, not per action.
-Rules: the elevation tool is found only in `/usr/sbin:/usr/bin:/sbin:/bin`; root is asked to run only a
-binary that is root-owned and not writable by others (so run the installed `/usr/local/bin/portui` or `/usr/local/bin/port`, not a copy in
-your home directory); a root process never elevates. `[behavior] elevation = "sudo" | "doas" | "none"`.
-Read-only actions (search, inspect, history) never ask. Not covered by automated tests: the real sudo prompt
-(tests use a fake `sudo`).
+### Masks and autounmask
 
-## Signals and the terminal
-SIGTERM/SIGHUP to `port` are forwarded to emerge's process group and `port` keeps waiting for emerge
-(it never abandons or SIGKILLs a running emerge); then terminal state is restored by normal return.
-SIGWINCH resizes the PTY so Portage output reflows. Ctrl-Z is ignored (and not forwarded): emerge runs
-in its own session with nothing to resume it. Ctrl-C reaches emerge through the PTY. If `port` itself
-crashes, the PTY closes and Portage receives SIGHUP; port cannot detach a running emerge.
-
-## History
-`port` keeps its own metadata (flags, mode, resolved atom, exit status, log path) in an append-only
-JSONL file: `/var/lib/port/history.jsonl` as root, `$XDG_STATE_HOME/port/history.jsonl` otherwise.
-One record per line, one `write_all` per record; unreadable or truncated lines are skipped with a
-warning. At `[history] max_bytes` (default 4 MiB) the file rotates to `history.jsonl.1`; one rotated
-generation is kept, so the oldest records eventually age out. Readers and rotation coordinate through
-`flock` on `history.jsonl.lock`. Portage's own data stays in `emerge.log`; `port history` reads it
-rather than copying it. The older `rebuilds.toml` is still read, never written.
-
-## More commands
-`port stats` (totals from emerge.log), `port doctor` (environment check), `port edit <file>` (safe editor
-for `/etc/portage/*` under `/run/port/edit.lock`; `._cfg*` files are redirected to dispatch-conf),
-`port security` (GLSA list, read-only), `port config check [FILE]` (offline validation), `port tip`,
-`port moo`, `port completions <shell>`, `port man`, and global `--dry-run` (previews, changes nothing,
-exit 0). In the dashboard `?` shows the keys; the mouse is optional (`[interface] mouse`), and Larry the
-Cow (`[interface] larry`) only states facts from checks that succeeded. The ebuild in
-`packaging/overlay/` is a template for a personal overlay or GURU (set `SRC_URI`).
-
-## Safer emerge usage
-- `port raw-emerge ...` looks at the arguments first. Mutating commands without `--ask`/`--pretend` get
-  `--ask` added (`[behavior] auto_ask = false` turns that off). `--unmerge` of critical packages (glibc,
-  portage, gcc, python, bash, ...) or of `@world`/`@system`, and `--nodeps`, need a typed `yes`. Bare
-  `--depclean`, `--emptytree @world` and `--autounmask-write` produce a warning or note. Your arguments are
-  never dropped or reordered.
-- `[update]` adds `changed_use` (`--changed-use` instead of `--newuse`: fewer rebuilds), `keep_going`
-  (`--keep-going`) and `backtrack` (`--backtrack=N`). Defaults are unchanged.
-- `rebuild` warns when `PORTAGE_TMPDIR` has under 5 GiB free and prints a time estimate from your own
-  `emerge.log` (median of earlier builds of that package; packages without history are listed, never guessed).
-
-## Choosing flags for `rebuild`
-- Guided: `sudo port rebuild <pkg>` asks optimization level, CPU tuning, LTO, then an "extra flags" step
-  (Tab inserts an example). Your choices are APPENDED to the flags the build uses now.
-- Direct: `--append-cflags='-g'` adds, `--cflags='-O2 -pipe'` replaces. Same for `--cxxflags`, `--ldflags`,
-  `--fflags`, `--fcflags` and `--rustflags`. Quote the value.
-- When the same flag appears twice, the last one wins (`-O2 ... -Ofast` means `-Ofast`; `-march=znver3 ...
-  -march=native` means native). The preview says so, and warns about `-Ofast`/`-ffast-math` and `-march=native`.
-- Rust packages (alacritty, ripgrep, ...) and Go packages do not use CFLAGS for their own code. The preview says
-  so when a package inherits `cargo` or `go-module`. For Rust use `--append-rustflags='-C target-cpu=native'`.
-  Portage does not record RUSTFLAGS, so `port verify` can show it was requested but not confirm it.
-- `port debug vdb <pkg>` shows what Portage recorded (CFLAGS, CXXFLAGS, LDFLAGS) for the installed build.
-
-## `port check` speed
-`port check` is quick by default; `port check --full` also runs the slow scans (`revdep-rebuild --pretend`,
-`eix-test-obsolete`), which can take 20 s or more. Bare package names work for `why` and `debug vdb`
-(`port why alacritty`); an ambiguous name lists the candidates.
-
-## Rebuild fallback
-`rebuild` first asks Portage (`emerge --pretend`) with explicit `--usepkg=n --usepkgonly=n --getbinpkg=n
---getbinpkgonly=n --buildpkg=n`. If a setup rejects that form ("no ebuilds to satisfy"), it retries the same
-version without those flags (binaries are kept out through `--ignore-default-opts` and
-`FEATURES=-buildpkg`), says which variant worked, and uses that variant for the real run. If every form is
-rejected, the error lists each command tried and the next manual check.
-
-## Machine-readable output and schema
-`--json` works for `check`, `doctor` (and `doctor --report`), `world`, `stats`, `news`, `clean --report` and `autounmask list`. `port config schema`
-prints a JSON Schema generated from `contrib/config.example.toml` (a copy is in `contrib/config.schema.json`).
-
-## Notifications and milestones
-`[interface] notify = true` sends a `notify-send` message after a run of 10 minutes or more. Under sudo it
-runs `notify-send` as `$SUDO_UID` (child process only; never root, never nested sudo). A milestone line is
-printed when the count of packages merged through `port` (completed merges seen in `emerge.log` during runs
-`port` started) reaches a multiple of 100.
-
-## Tests that need a terminal
-`tests/pty_dashboard.rs` runs the real binary in a pseudo-terminal: normal exit, panic and SIGTERM all
-restore the screen, mouse capture and raw mode; Ctrl-Z does not stop it; a queued action hands the
-terminal to emerge. These use feature-gated hooks (`PORT_TEST_PATH`, `PORT_TEST_STATE_DIR`,
-`PORT_TEST_PANIC`) that exist only when built with `--features test-shims`, never in a normal build.
-The idle dashboard is covered by a deterministic test: 30 idle seconds cause exactly one wakeup per second
-and zero redraws (`tests/tui.rs`).
-
-## Non-goals
-`port` will never: edit `make.conf`, or edit anything in `/etc/portage/` outside its own marked,
-journaled, revertible blocks (autounmask entries and, as an approved change, failed-build recovery
-`package.env` entries with their `env/port-*.conf` files; both only after you confirm, except routine
-autounmask changes with `auto_apply` set by root; one-shot USE/rebuild/`-j1`/`ACCEPT_KEYWORDS` overrides
-live in the emerge child's environment); talk to the network itself (no curl/git/update checks: all network
-activity goes through `emerge`, `eix`, `emlop`, `glsa-check`, `eselect`); implement its own dependency
-resolver, resident daemon, binhost server, config merger or package database.
-
-## Root requirements
-| Command | Needs root |
-| :--- | :--- |
-| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes, `patch add/remove`, `variant` (build/pick/drop) | yes: `sudo port rebuild nvim` |
-| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags`, `patch list`, `variant list` | no |
-
-Commands that need root fail before spawning `emerge`, with the exact `sudo port ...` line to run.
-
-## Configuration
-`contrib/config.example.toml` lists every key, its default, and whether it is allowed in a user copy
-under `sudo`.
-`~/.config/port/config.toml` (or `$XDG_CONFIG_HOME`, `--config`, `$PORT_CONFIG`). Unknown keys
-and invalid values are rejected. Defaults:
-
-```toml
-[ui]
-theme = "catppuccin-mocha"      # catppuccin-latte, mono
-animations = true
-show_package_details = true
-show_recent_output = true
-compact_install = true
-[update]
-sync = true
-eix_update = true
-deep = true
-newuse = true
-with_bdeps = false
-depclean = true
-preserved_rebuild = true
-[resolver]
-use_eix = true
-fuzzy_matching = true
-fuzzy_distance = 2              # 0-5
-auto_select_exact = true
-[output]
-quiet_build = true
-save_session_logs = true
-timestamps = true
-[behavior]
-stop_on_failure = true
-confirm_removals = true
-[paths]                         # optional overrides
-vdb = "/var/db/pkg"
-eix_cache = "/var/cache/eix/portage.eix"
-repos_dir = "/var/db/repos"
-portage_tmpdir = "/var/tmp/portage"
-emerge_log = "/var/log/emerge.log"
-```
-Under `sudo`, HOME may be your user's or root's; use `--config` or `PORT_CONFIG` if unsure.
-
-## Safety
-No shell execution (argument vectors only); no concurrent emerge; depclean is previewed, confirmed
-by `port`, then confirmed again by Portage `--ask`; a failed world update stops the workflow and
-cleanup is skipped; declined steps are reported as incomplete; distfiles are never cleaned by `update`.
-
-## Development
-`cargo test` uses mock executables only; nothing touches a real package database.
-
-## Verification status
-Run on the author's real Gentoo machine (Portage 3.0.83, eix XML format 16): install, update and the
-dashboard work. Real output captured with `contrib/capture-fixtures.sh` lives in `tests/fixtures/real/`
-and is checked by golden tests (`tests/real_fixtures.rs`):
-- `emerge --pretend` of an up-to-date `@world` and of an up-to-date package (`Total: 0 packages`);
-- autounmask suggestions for a live ebuild (`=app-editors/neovim-9999 **`) together with its plan line;
-- `eix --xml` (version 16: masks are `<mask type="..."/>` elements, no keywords attribute, no
-  `repository` attribute for the main tree);
-- `portageq envvar -v` (values shell-quoted, e.g. `'"'"'` inside `EMERGE_DEFAULT_OPTS`), `emerge --info`.
-
-The real fixtures led to three fixes: eix mask elements were ignored (everything looked unmasked),
-shell-quoted envvar values were mangled, and an empty but complete plan was reported as unparseable.
-
-Still mock-only (synthetic text in unit tests until captured): a non-empty `--pretend` plan, blockers,
-slot conflicts, USE changes, REQUIRED_USE, package.mask unmasks, failed build logs
-(`tests/fixtures/buildfail/`), and the progress/error lines parsed by the compact screen.
-
-## Masks and autounmask
 Install and update are reactive: `port` reads the output of the run that already failed, so a
 normal install costs no extra dependency calculation.
 
@@ -385,7 +172,8 @@ sudo port autounmask <pkgs>             # check in advance, without installing (
 Reverting a keyword/unmask entry of an installed package shows the same downgrade warning.
 Disable with `--no-autounmask` or `behavior.autounmask = false`.
 
-## When Portage fails: explanations and retries
+### When Portage fails: explanations and retries
+
 After a failure that autounmask cannot fix, `port` explains Portage's output and names the next step
 (`[install] explain_failures`, default on). Unrecognised output gets no guess.
 
@@ -426,7 +214,8 @@ Other recognised cases: package not found (search, sync, overlay hint), binary-o
 binary, every version masked (EAPI too new → update Portage first; profile masks), REQUIRED_USE (with a
 ready `package.use` line), circular dependencies, fetch failures and fetch restriction, checksum mismatches.
 
-## Quiet sync and eix refresh
+### Quiet sync and eix refresh
+
 During `port update` and `port sync`, the output of the sync (including postsync hooks such as eix's,
 which run `eix-update`) and of `eix-update` goes to the session log only. Afterwards port prints the
 repositories synced (and any that failed), the eix database size and, if eix could not read some
@@ -449,7 +238,8 @@ repeat the same work). This happens with overlays that ship no metadata cache: e
 and ebuilds written for older eclasses or Python versions fail. A failed sync also shows its last 20
 lines. With `--no-tui` the raw output is shown as before.
 
-## Maintenance commands
+### Maintenance commands
+
 Every one of these previews with `--dry-run`, and records what it did in the action journal
 (`actions.jsonl` in the state dir), which `port history` shows after Portage's own history.
 
@@ -469,7 +259,120 @@ Every one of these previews with `--dry-run`, and records what it did in the act
 Resolution retries (`--backtrack`, `--complete-graph`, `--verbose-conflicts`, `--exclude`) are offered after a
 failed install or update; see "When Portage fails".
 
-## Variant builds
+### History
+
+`port` keeps its own metadata (flags, mode, resolved atom, exit status, log path) in an append-only
+JSONL file: `/var/lib/port/history.jsonl` as root, `$XDG_STATE_HOME/port/history.jsonl` otherwise.
+One record per line, one `write_all` per record; unreadable or truncated lines are skipped with a
+warning. At `[history] max_bytes` (default 4 MiB) the file rotates to `history.jsonl.1`; one rotated
+generation is kept, so the oldest records eventually age out. Readers and rotation coordinate through
+`flock` on `history.jsonl.lock`. Portage's own data stays in `emerge.log`; `port history` reads it
+rather than copying it. The older `rebuilds.toml` is still read, never written.
+
+### More commands
+
+`port stats` (totals from emerge.log), `port doctor` (environment check), `port edit <file>` (safe editor
+for `/etc/portage/*` under `/run/port/edit.lock`; `._cfg*` files are redirected to dispatch-conf),
+`port security` (GLSA list, read-only), `port config check [FILE]` (offline validation), `port tip`,
+`port moo`, `port completions <shell>`, `port man`, and global `--dry-run` (previews, changes nothing,
+exit 0). In the dashboard `?` shows the keys; the mouse is optional (`[interface] mouse`), and Larry the
+Cow (`[interface] larry`) only states facts from checks that succeeded. The ebuild in
+`packaging/overlay/` is a template for a personal overlay or GURU (set `SRC_URI`).
+
+### Bug reports
+
+`port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,
+rustc and ld versions, `emerge --info`, and the last 100 lines of a build log (default: the newest
+`build.log` under `PORTAGE_TMPDIR`). The host name, your user name and home directory are replaced;
+check the text before posting it. Read-only; `--json` wraps the text.
+
+### Machine-readable output and schema
+
+`--json` works for `check`, `doctor` (and `doctor --report`), `world`, `stats`, `news`, `clean --report` and `autounmask list`. `port config schema`
+prints a JSON Schema generated from `contrib/config.example.toml` (a copy is in `contrib/config.schema.json`).
+
+### Notifications and milestones
+
+`[interface] notify = true` sends a `notify-send` message after a run of 10 minutes or more. Under sudo it
+runs `notify-send` as `$SUDO_UID` (child process only; never root, never nested sudo). A milestone line is
+printed when the count of packages merged through `port` (completed merges seen in `emerge.log` during runs
+`port` started) reaches a multiple of 100.
+
+## Advanced
+
+### Choosing flags for `rebuild`
+
+- Guided: `sudo port rebuild <pkg>` asks optimization level, CPU tuning, LTO, then an "extra flags" step
+  (Tab inserts an example). Your choices are APPENDED to the flags the build uses now.
+- Direct: `--append-cflags='-g'` adds, `--cflags='-O2 -pipe'` replaces. Same for `--cxxflags`, `--ldflags`,
+  `--fflags`, `--fcflags` and `--rustflags`. Quote the value.
+- When the same flag appears twice, the last one wins (`-O2 ... -Ofast` means `-Ofast`; `-march=znver3 ...
+  -march=native` means native). The preview says so, and warns about `-Ofast`/`-ffast-math` and `-march=native`.
+- Rust packages (alacritty, ripgrep, ...) and Go packages do not use CFLAGS for their own code. The preview says
+  so when a package inherits `cargo` or `go-module`. For Rust use `--append-rustflags='-C target-cpu=native'`.
+  Portage does not record RUSTFLAGS, so `port verify` can show it was requested but not confirm it.
+- `port debug vdb <pkg>` shows what Portage recorded (CFLAGS, CXXFLAGS, LDFLAGS) for the installed build.
+
+### Rebuild with temporary flags
+
+```bash
+sudo port rebuild media-libs/mesa                       # interactive chooser (TUI)
+sudo port rebuild media-libs/mesa --cflags "-O3 -march=native -pipe"
+sudo port rebuild media-libs/mesa --append-cflags "-flto" --append-ldflags "-flto"
+sudo port rebuild sys-devel/gcc --cflags "-O3 -march=native -pipe" --cxxflags "-O3 -march=native -pipe" --ldflags "-Wl,-O1"
+```
+Options: `--cflags --cxxflags --ldflags --fflags --fcflags` replace; `--append-*` append to the effective value
+(read with `portageq envvar`; an unavailable value is an error, never an append to nothing). Supplying both for one
+variable, repeating one, or an unknown option is rejected. With no flags, the chooser asks: optimization
+(-O2/-O3/-Ofast/-Os), CPU (`-march=native`, or `-mcpu=native` where the compiler needs it, offered only when a probe of
+your compiler accepts it), LTO (full: `-flto=auto` on GCC, `-flto` on Clang; ThinLTO only when the compiler is Clang),
+and optional extra flags. Choices are appended to your current flags. Also reachable from the dashboard: Maintenance → 6.
+
+Behavior: the target must be installed; several versions/slots give a numbered choice (never an arbitrary pick). It runs
+`emerge --ask --verbose --oneshot --reinstall-atoms cat/pn:slot ATOM`
+with `ATOM = =cat/pn-ver:slot::repo` (exact installed instance; Portage only accepts `cat/pn[:slot]` in `--reinstall-atoms`), through the same runner and compact screen as installs.
+`portageq best_visible` first checks that this exact version still has a visible ebuild; if not, port stops and explains rather
+than upgrading. No unmerge, no `--deep`/`--emptytree`, world file untouched (`--oneshot`). Overrides exist only in the emerge
+child's environment; no config file is touched. The preview shows actual effective values and states that overrides apply to
+**every package compiled in that transaction**, and that `package.env` entries may still take precedence.
+Masks hit during the rebuild go through the same reviewed, reversible autounmask prompt.
+`port history` now also lists these rebuilds from `~/.local/state/port/rebuilds.toml` (flags with replace/append, exact atom,
+start/end, exit, log path). A rebuild is journaled "started" before Portage runs and finalized only after it exits;
+an interrupted one shows as INTERRUPTED.
+
+Source-only guarantee: port adds no `--usepkg=n`-style flags (Portage treats `--usepkgonly=n` as present, which makes
+resolution fail with "no ebuilds to satisfy"). A plain emerge builds from source; only `EMERGE_DEFAULT_OPTS` can enable
+binaries, so port reads it with `portageq` and, if it contains `--usepkg/--getbinpkg/-k/-g`-style options, runs with
+`--ignore-default-opts` plus your remaining default options.
+
+### Rebuild fallback
+
+`rebuild` first asks Portage (`emerge --pretend`) with explicit `--usepkg=n --usepkgonly=n --getbinpkg=n
+--getbinpkgonly=n --buildpkg=n`. If a setup rejects that form ("no ebuilds to satisfy"), it retries the same
+version without those flags (binaries are kept out through `--ignore-default-opts` and
+`FEATURES=-buildpkg`), says which variant worked, and uses that variant for the real run. If every form is
+rejected, the error lists each command tried and the next manual check.
+
+### Verifying a rebuild
+
+`port verify <package>` (read-only, no root) compares the rebuild journal with Portage's own install record in
+`/var/db/pkg/<cat>/<pf>/`: Portage reported success; the same version is still the only one installed (not upgraded);
+`BUILD_TIME` is later than the rebuild's start; and the recorded `CFLAGS/CXXFLAGS/LDFLAGS/FFLAGS/FCFLAGS` equal what port
+passed. Exit code 0 only when every check passes. Portage records the flags it was *given*; ebuilds can still filter some
+at compile time, so for the compiler lines themselves read the build log.
+Manual equivalent:
+```bash
+d=/var/db/pkg/x11-terms/alacritty-0.16.1
+date -u -d @"$(cat $d/BUILD_TIME)"; cat $d/CFLAGS $d/CXXFLAGS $d/LDFLAGS
+```
+
+The rebuild journal lives in `/var/lib/port/rebuilds.toml` (override: `[paths] state_dir`), so `sudo port rebuild` and a plain
+`port verify` / `port history` see the same data. Older entries kept in `~/.local/state/port/` (root's home when run through
+sudo) are still read: use `sudo port verify <pkg>` to see them. Without any journal record, `verify` prints the package's
+install record (build time and recorded flags) instead.
+
+### Variant builds
+
 Build the installed version of a package twice with different flags, compare the two, and keep the better
 one. Portage cannot hold two installs of one version and slot, so the variants live as binary packages in
 separate PKGDIRs under `/var/cache/port/variants/<cat>/<pn>/<name>/` (`[paths] variants_dir`).
@@ -514,28 +417,8 @@ package, or compare sizes only. `--version` measures start-up; for real work giv
 --usepkgonly --buildpkg=n` from its PKGDIR) and the other is deleted. `both` or Enter keeps everything for
 later (`pick`, `drop`). Every step is in the action journal (`port history`).
 
-## Menus
-Every feature is a `port` subcommand and also reachable from the menus (bare `port`, and `portui`):
+### Binary packages
 
-| # | Menu | What is behind it |
-| ---: | :--- | :--- |
-| 1–8 | Update, Install, Remove, Search, Inspect, History, Maintenance, Raw emerge | as before |
-| 9 | USE flags of a package | `port use`: show, then optional changes |
-| 10 | Variant builds | `port variant`: wizard, build, compare, keep; also pick/bench/drop |
-| 11 | Overlays | `port overlay`: list, enable, disable, list available |
-| 7 | Maintenance | depclean, preserved rebuild, distfiles (deep), checks, sync, rebuild with flags, resume, fetch first, binpkgs (deep), build logs, CPU flags, patches, autounmask entries, news, bug report, doctor |
-
-## Bug reports
-`port doctor --report [--log FILE]` prints a paste-ready report: port, kernel, Portage, eix, gcc/clang,
-rustc and ld versions, `emerge --info`, and the last 100 lines of a build log (default: the newest
-`build.log` under `PORTAGE_TMPDIR`). The host name, your user name and home directory are replaced;
-check the text before posting it. Read-only; `--json` wraps the text.
-
-## Already-installed packages
-`port install` adds `--noreplace` (`[install] noreplace`, default on): a package that is already installed
-is added to @world and not rebuilt, and `port` says so. `--reinstall` rebuilds anyway.
-
-## Binary packages (v0.2)
 Portage does all binary work; `port` only adds its native flags.
 
 | mode | flag | falls back to compiling |
@@ -562,50 +445,236 @@ screen labels a package "binary" only when Portage itself printed `Emerging bina
 Autounmask is reactive: it reads the output of an install that already failed, so no extra
 `--pretend` runs happen (`port autounmask <pkg>` is the only explicit probe).
 
-## Rebuild with temporary flags (v0.3)
-```bash
-sudo port rebuild media-libs/mesa                       # interactive chooser (TUI)
-sudo port rebuild media-libs/mesa --cflags "-O3 -march=native -pipe"
-sudo port rebuild media-libs/mesa --append-cflags "-flto" --append-ldflags "-flto"
-sudo port rebuild sys-devel/gcc --cflags "-O3 -march=native -pipe" --cxxflags "-O3 -march=native -pipe" --ldflags "-Wl,-O1"
+### `port tune` (advisory)
+
+Opt-in with `[tuning] collect = true`. While an emerge that `port` launched is merging, a sampler thread
+reads `/proc/loadavg`, `/proc/meminfo` and `/proc/pressure/*` (1 s for the first 60 s, then 3 s), keeps
+only minima/peaks, and stops when emerge exits; one record per run goes to `tuning.jsonl` in the state
+dir (nothing is written when collection is off). `port tune [--profile fast|balanced|quiet]` prints
+estimates with run count and confidence, withholds numbers below 5 runs, and never edits `make.conf` or
+any other file. Missing PSI or `/proc` files are reported as notes. Heuristics: memory pressure lowers
+jobs (RAM-per-job 1.0/1.5/2.0 GiB for fast/balanced/quiet, capped by cores); consistently idle CPU with no
+memory/IO pressure raises jobs by at most 25%. Package durations come from `emerge.log` only (no `emlop`
+integration). Measured sampler cost: about 22 µs per sample in a debug build (one sample per second).
+
+### Safer emerge usage
+
+- `port raw-emerge ...` looks at the arguments first. Mutating commands without `--ask`/`--pretend` get
+  `--ask` added (`[behavior] auto_ask = false` turns that off). `--unmerge` of critical packages (glibc,
+  portage, gcc, python, bash, ...) or of `@world`/`@system`, and `--nodeps`, need a typed `yes`. Bare
+  `--depclean`, `--emptytree @world` and `--autounmask-write` produce a warning or note. Your arguments are
+  never dropped or reordered.
+- `[update]` adds `changed_use` (`--changed-use` instead of `--newuse`: fewer rebuilds), `keep_going`
+  (`--keep-going`) and `backtrack` (`--backtrack=N`). Defaults are unchanged.
+- `rebuild` warns when `PORTAGE_TMPDIR` has under 5 GiB free and prints a time estimate from your own
+  `emerge.log` (median of earlier builds of that package; packages without history are listed, never guessed).
+
+## Safety
+
+### Security model under `sudo`
+
+- Root resolves `emerge`, `eix`, `portageq`, `equery`, ... only from `/usr/sbin:/usr/bin:/sbin:/bin`
+  (never `$PATH`), and children of a root `port` get that fixed `PATH`. There is no binary-override
+  variable; fake-tool shims exist only with the `test-shims` cargo feature (tests).
+- Config: `/etc/port/config.toml` (root-owned, trusted) is overlaid by the invoking user's
+  `~/.config/port/config.toml` (found via passwd for `$SUDO_USER`, or `--config`), which is untrusted:
+  declarative keys only, and every `[paths]` value must be an absolute path under `/etc` or `/var`
+  without `..`. `$PORT_CONFIG` and `$XDG_CONFIG_HOME` are ignored for root.
+- Root state: journal in `/var/lib/port/`, session logs in `/var/log/port/` (separate from
+  `emerge.log`); nothing is written into the invoking user's home. Non-root: `$XDG_STATE_HOME/port/`.
+- No `setuid`, no nested `sudo` from a root process, and no custom Portage lock check (`emerge` reports its
+  own lock failure). The only place `port` names `sudo`/`doas` is dashboard elevation (below).
+
+### Elevation from the dashboard
+
+Start `portui` (or bare `port` for the plain menu) as your normal user. Queue actions as usual; actions that change the system are marked `[sudo]` on
+the plan screen. Press Enter and `port` re-runs the queue through `sudo` on the same terminal: sudo asks for
+your password itself (`port` never sees, stores or forwards it), the actions run as root, and you are back
+in the dashboard afterwards. sudo's own timestamp means you are asked once every few minutes, not per action.
+Rules: the elevation tool is found only in `/usr/sbin:/usr/bin:/sbin:/bin`; root is asked to run only a
+binary that is root-owned and not writable by others (so run the installed `/usr/local/bin/portui` or `/usr/local/bin/port`, not a copy in
+your home directory); a root process never elevates. `[behavior] elevation = "sudo" | "doas" | "none"`.
+Read-only actions (search, inspect, history) never ask. Not covered by automated tests: the real sudo prompt
+(tests use a fake `sudo`).
+
+### Root requirements
+
+| Command | Needs root |
+| :--- | :--- |
+| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes, `patch add/remove`, `variant` (build/pick/drop) | yes: `sudo port rebuild nvim` |
+| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags`, `patch list`, `variant list` | no |
+
+Commands that need root fail before spawning `emerge`, with the exact `sudo port ...` line to run.
+
+### Signals and the terminal
+
+SIGTERM/SIGHUP to `port` are forwarded to emerge's process group and `port` keeps waiting for emerge
+(it never abandons or SIGKILLs a running emerge); then terminal state is restored by normal return.
+SIGWINCH resizes the PTY so Portage output reflows. Ctrl-Z is ignored (and not forwarded): emerge runs
+in its own session with nothing to resume it. Ctrl-C reaches emerge through the PTY. If `port` itself
+crashes, the PTY closes and Portage receives SIGHUP; port cannot detach a running emerge.
+
+### Safety rules
+
+No shell execution (argument vectors only); no concurrent emerge; depclean is previewed, confirmed
+by `port`, then confirmed again by Portage `--ask`; a failed world update stops the workflow and
+cleanup is skipped; declined steps are reported as incomplete; distfiles are never cleaned by `update`.
+
+### Non-goals
+
+`port` will never: edit `make.conf`, or edit anything in `/etc/portage/` outside its own marked,
+journaled, revertible blocks (autounmask entries and, as an approved change, failed-build recovery
+`package.env` entries with their `env/port-*.conf` files; both only after you confirm, except routine
+autounmask changes with `auto_apply` set by root; one-shot USE/rebuild/`-j1`/`ACCEPT_KEYWORDS` overrides
+live in the emerge child's environment); talk to the network itself (no curl/git/update checks: all network
+activity goes through `emerge`, `eix`, `emlop`, `glsa-check`, `eselect`); implement its own dependency
+resolver, resident daemon, binhost server, config merger or package database.
+
+## Configuration
+
+`contrib/config.example.toml` lists every key, its default, and whether it is allowed in a user copy
+under `sudo`.
+`~/.config/port/config.toml` (or `$XDG_CONFIG_HOME`, `--config`, `$PORT_CONFIG`). Unknown keys
+and invalid values are rejected. Defaults:
+
+```toml
+[ui]
+theme = "catppuccin-mocha"      # catppuccin-latte, mono
+animations = true
+show_package_details = true
+show_recent_output = true
+compact_install = true
+[update]
+sync = true
+eix_update = true
+deep = true
+newuse = true
+with_bdeps = false
+depclean = true
+preserved_rebuild = true
+[resolver]
+use_eix = true
+fuzzy_matching = true
+fuzzy_distance = 2              # 0-5
+auto_select_exact = true
+[output]
+quiet_build = true
+save_session_logs = true
+timestamps = true
+[behavior]
+stop_on_failure = true
+confirm_removals = true
+[paths]                         # optional overrides
+vdb = "/var/db/pkg"
+eix_cache = "/var/cache/eix/portage.eix"
+repos_dir = "/var/db/repos"
+portage_tmpdir = "/var/tmp/portage"
+emerge_log = "/var/log/emerge.log"
 ```
-Options: `--cflags --cxxflags --ldflags --fflags --fcflags` replace; `--append-*` append to the effective value
-(read with `portageq envvar`; an unavailable value is an error, never an append to nothing). Supplying both for one
-variable, repeating one, or an unknown option is rejected. With no flags, the chooser asks: optimization
-(-O2/-O3/-Ofast/-Os), CPU (`-march=native`, or `-mcpu=native` where the compiler needs it, offered only when a probe of
-your compiler accepts it), LTO (full: `-flto=auto` on GCC, `-flto` on Clang; ThinLTO only when the compiler is Clang),
-and optional extra flags. Choices are appended to your current flags. Also reachable from the dashboard: Maintenance → 6.
+Under `sudo`, HOME may be your user's or root's; use `--config` or `PORT_CONFIG` if unsure.
 
-Behavior: the target must be installed; several versions/slots give a numbered choice (never an arbitrary pick). It runs
-`emerge --ask --verbose --oneshot --reinstall-atoms cat/pn:slot ATOM`
-with `ATOM = =cat/pn-ver:slot::repo` (exact installed instance; Portage only accepts `cat/pn[:slot]` in `--reinstall-atoms`), through the same runner and compact screen as installs.
-`portageq best_visible` first checks that this exact version still has a visible ebuild; if not, port stops and explains rather
-than upgrading. No unmerge, no `--deep`/`--emptytree`, world file untouched (`--oneshot`). Overrides exist only in the emerge
-child's environment; no config file is touched. The preview shows actual effective values and states that overrides apply to
-**every package compiled in that transaction**, and that `package.env` entries may still take precedence.
-Masks hit during the rebuild go through the same reviewed, reversible autounmask prompt.
-`port history` now also lists these rebuilds from `~/.local/state/port/rebuilds.toml` (flags with replace/append, exact atom,
-start/end, exit, log path). A rebuild is journaled "started" before Portage runs and finalized only after it exits;
-an interrupted one shows as INTERRUPTED.
+## Performance
 
-Source-only guarantee: port adds no `--usepkg=n`-style flags (Portage treats `--usepkgonly=n` as present, which makes
-resolution fail with "no ebuilds to satisfy"). A plain emerge builds from source; only `EMERGE_DEFAULT_OPTS` can enable
-binaries, so port reads it with `portageq` and, if it contains `--usepkg/--getbinpkg/-k/-g`-style options, runs with
-`--ignore-default-opts` plus your remaining default options.
+### Native reads, caches and the scheduler
 
-## Verifying a rebuild
-`port verify <package>` (read-only, no root) compares the rebuild journal with Portage's own install record in
-`/var/db/pkg/<cat>/<pf>/`: Portage reported success; the same version is still the only one installed (not upgraded);
-`BUILD_TIME` is later than the rebuild's start; and the recorded `CFLAGS/CXXFLAGS/LDFLAGS/FFLAGS/FCFLAGS` equal what port
-passed. Exit code 0 only when every check passes. Portage records the flags it was *given*; ebuilds can still filter some
-at compile time, so for the compiler lines themselves read the build log.
-Manual equivalent:
+- **Native reads, no subprocess.** `port belongs` reads the vdb's `CONTENTS` files; `port why` and
+  `port info --rdeps/--deps/--uses/--files` read the recorded `*DEPEND`, `USE`/`IUSE` and `CONTENTS` of
+  installed packages. `equery` is used only for packages that are not installed.
+- **emerge.log is read incrementally.** Build-time estimates keep a small index
+  (`emerge-log-durations.json` in the state dir) and parse only what was appended since; a rotated log is
+  read again. Milestones and `port tune` read only the bytes their own run appended.
+- **Batched queries.** Several `portageq envvar` values are read in one `-v` call.
+- **One scheduler for concurrency.** Every command port runs is classed as read-only (queries),
+  snapshot (`emerge --pretend`: read-only, but waits for any writer, as Portage would make it wait for its
+  vdb lock), repository-writing (sync, eix-update, `--regen`) or vdb-writing (merge, unmerge, depclean).
+  Queries run in parallel; repository writes run one at a time in order (eix-update after the sync, never alongside it);
+  writers never overlap. Preflight, `port check`, `port search` and workflow steps all go through it.
+  `[scheduler] read_during_merge = false` also keeps queries out of a running merge.
+- **No repeated `emerge --pretend`.** `port update --pretend` and `port install --pretend` store their
+  result under a key of everything Portage's answer depends on (arguments, relevant environment variables,
+  world file, installed packages, every repository's sync state, all of `/etc/portage`, the binary package
+  index). Asked again with nothing changed, port prints the saved result instantly and says so; any change
+  recalculates. The newest 8 results are kept in `pretend-cache/` in the state dir.
+- **Measuring.** `PORT_TIMING=1` prints start-up marks and, for every external command, its wall time.
+  `contrib/perf.sh` (hyperfine) times the external tools against port's native replacements and writes
+  `docs/perf.md` (each run is kept in `docs/perf-runs/`). Machine-only checks:
+  `sudo contrib/stress-readonly.sh` (queries during a real merge: lock errors?),
+  `sudo contrib/regen-test.sh` (does `emerge --regen` help repositories without a metadata cache?),
+  `contrib/bench-opt.sh` (opt-level 2 against 3). Results and conclusions: `docs/perf.md`.
+
+### Start-up speed
+
+The dashboard draws immediately and runs its checks in the background; the status line fills in as results
+arrive (a few hundred ms for most, seconds for `glsa-check` and `eselect news`, which start Python).
+Advisory and news results are cached by what they depend on, not by age (`preflight-glsa.cache`,
+`preflight-news.cache` in the state dir): advisories by the repositories' GLSA directories and the
+installed-package database, news by the news directories and your read/skip state. If nothing changed, no
+command runs. If something did, the old answer is shown at once, labelled "as of HH:MM, refreshing…", and
+replaced when the background check finishes. `PORT_TIMING=1 portui` prints where start-up time goes to
+stderr (process start, terminal ready, first frame, each check with its duration). Switch checks off entirely with `[preflight] enabled = false`.
+
+### Preflight (read-only startup checks)
+
+The dashboard and `port check` run a fixed whitelist on worker threads: eix index age, unread news
+(`eselect news count new`), pending `._cfg*` files, free disk space (distfiles and build dir; warns below
+5 GiB), preserved libraries, and open GLSAs (`glsa-check --list affected`). Each task has a timeout
+(`[preflight] timeout_secs`, default 5); anything slow, missing or failing shows as "unavailable" and is
+never turned into a claim. Nothing here writes Portage state or starts emerge. `raw-emerge`,
+`--version`, `--help` and every non-dashboard command run no preflight. Cost measured in a debug build
+with a fake `eselect`: about 6 ms for all six tasks in parallel; with real tools the cost is dominated by
+`eselect`/`glsa-check` start-up (not benchmarked here).
+
+### `port check` speed
+
+`port check` is quick by default; `port check --full` also runs the slow scans (`revdep-rebuild --pretend`,
+`eix-test-obsolete`), which can take 20 s or more. Bare package names work for `why` and `debug vdb`
+(`port why alacritty`); an ambiguous name lists the candidates.
+
+## Development
+
+### Building and testing
+
+`cargo test` uses mock executables only; nothing touches a real package database. Run it in both
+configurations, as CI does:
+
 ```bash
-d=/var/db/pkg/x11-terms/alacritty-0.16.1
-date -u -d @"$(cat $d/BUILD_TIME)"; cat $d/CFLAGS $d/CXXFLAGS $d/LDFLAGS
+cargo test --features test-shims
+cargo test --no-default-features --features test-shims
+cargo clippy --all-targets --features test-shims -- -D warnings
 ```
 
-The rebuild journal lives in `/var/lib/port/rebuilds.toml` (override: `[paths] state_dir`), so `sudo port rebuild` and a plain
-`port verify` / `port history` see the same data. Older entries kept in `~/.local/state/port/` (root's home when run through
-sudo) are still read: use `sudo port verify <pkg>` to see them. Without any journal record, `verify` prints the package's
-install record (build time and recorded flags) instead.
+### Tests that need a terminal
+
+`tests/pty_dashboard.rs` runs the real binary in a pseudo-terminal: normal exit, panic and SIGTERM all
+restore the screen, mouse capture and raw mode; Ctrl-Z does not stop it; a queued action hands the
+terminal to emerge. These use feature-gated hooks (`PORT_TEST_PATH`, `PORT_TEST_STATE_DIR`,
+`PORT_TEST_PANIC`) that exist only when built with `--features test-shims`, never in a normal build.
+The idle dashboard is covered by a deterministic test: 30 idle seconds cause exactly one wakeup per second
+and zero redraws (`tests/tui.rs`).
+
+### Verification status
+
+Run on the author's real Gentoo machine (Portage 3.0.83, eix XML format 16): install, update and the
+dashboard work. Real output captured with `contrib/capture-fixtures.sh` lives in `tests/fixtures/real/`
+and is checked by golden tests (`tests/real_fixtures.rs`):
+- `emerge --pretend` of an up-to-date `@world` and of an up-to-date package (`Total: 0 packages`);
+- autounmask suggestions for a live ebuild (`=app-editors/neovim-9999 **`) together with its plan line;
+- `eix --xml` (version 16: masks are `<mask type="..."/>` elements, no keywords attribute, no
+  `repository` attribute for the main tree);
+- `portageq envvar -v` (values shell-quoted, e.g. `'"'"'` inside `EMERGE_DEFAULT_OPTS`), `emerge --info`.
+
+The real fixtures led to three fixes: eix mask elements were ignored (everything looked unmasked),
+shell-quoted envvar values were mangled, and an empty but complete plan was reported as unparseable.
+
+Still mock-only (synthetic text in unit tests until captured): a non-empty `--pretend` plan, blockers,
+slot conflicts, USE changes, REQUIRED_USE, package.mask unmasks, failed build logs
+(`tests/fixtures/buildfail/`), and the progress/error lines parsed by the compact screen.
+
+### Documents
+
+- `docs/perf.md`: measurements, before/after tables, answers to the performance questions; raw runs in
+  `docs/perf-runs/`.
+- `docs/review-2026-12.md`: the polish review (findings, decisions, status).
+- `tests/fixtures/real/`: real Portage/eix output and its golden summaries.
+- `.github/workflows/ci.yml`: clippy with `-D warnings` and tests for both feature sets, the Rust 1.75
+  check, `cargo audit`.
