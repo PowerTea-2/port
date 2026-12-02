@@ -140,7 +140,11 @@ impl Executor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let (Some(mut so), Some(mut se)) = (child.stdout.take(), child.stderr.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("no pipes to the child"));
+        };
         let t_out = std::thread::spawn(move || {
             let mut b = Vec::new();
             let _ = so.read_to_end(&mut b);

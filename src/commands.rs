@@ -1513,7 +1513,18 @@ pub(crate) fn portage_dir(ctx: &Ctx) -> std::path::PathBuf {
 
 /// Asks Portage what it would need (read-only), shows the exact config lines, and applies
 /// them only after confirmation. Returns false when the user declines or nothing can proceed.
-pub fn ensure_unmasked(ctx: &Ctx, atoms: &[String], p: &mut dyn Prompter) -> Result<bool> {
+/// Outcome of the explicit autounmask check (`port autounmask <pkgs>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unmask {
+    /// Nothing (more) is needed.
+    Ready,
+    /// The user declined the changes.
+    Declined,
+    /// Portage cannot install it, and no config change would help (explained already).
+    Impossible,
+}
+
+pub fn ensure_unmasked(ctx: &Ctx, atoms: &[String], p: &mut dyn Prompter) -> Result<Unmask> {
     require_tool(&ctx.exec, "emerge", "Portage is required.")?;
     for _round in 0..5 {
         let r = run_headless(&ctx.exec, "emerge", &autounmask::preview_args(atoms), &[], None)?;
@@ -1523,21 +1534,21 @@ pub fn ensure_unmasked(ctx: &Ctx, atoms: &[String], p: &mut dyn Prompter) -> Res
                 let ds = workflow::diagnose::analyze(&r.lines, &[]);
                 if !ds.is_empty() {
                     p.say(&format!("\nPortage cannot install this, and no config change would help:{}", workflow::diagnose::render(&ds)));
-                    return Ok(false);
+                    return Ok(Unmask::Impossible);
                 }
             }
-            return Ok(true);
+            return Ok(Unmask::Ready);
         }
         match offer_changes(ctx, &changes, p, false)? {
             Consent::Nothing => {
                 p.say("Portage still reports needed changes, but they are already present in your config. Not changing anything.");
-                return Ok(true);
+                return Ok(Unmask::Ready);
             }
-            Consent::Declined | Consent::OneShot(_) => return Ok(false),
+            Consent::Declined | Consent::OneShot(_) => return Ok(Unmask::Declined),
             Consent::Applied { .. } => p.say("Applied. Re-checking..."),
         }
     }
-    Ok(true)
+    Ok(Unmask::Ready)
 }
 
 pub fn cmd_autounmask(ctx: &Ctx, a: &AutounmaskArgs, p: &mut dyn Prompter) -> Result<i32> {
@@ -1596,12 +1607,19 @@ pub fn cmd_autounmask(ctx: &Ctx, a: &AutounmaskArgs, p: &mut dyn Prompter) -> Re
                 anyhow::bail!("give packages to check, or use: port autounmask list | revert | tidy");
             }
             let atoms = resolve(ctx, &a.packages, false, p)?;
-            Ok(if ensure_unmasked(ctx, &atoms, p)? {
-                println!("No further configuration changes are needed for: {}", atoms.join(" "));
-                0
-            } else {
-                println!("Declined; nothing was changed.");
-                1
+            Ok(match ensure_unmasked(ctx, &atoms, p)? {
+                Unmask::Ready => {
+                    println!("No further configuration changes are needed for: {}", atoms.join(" "));
+                    0
+                }
+                Unmask::Declined => {
+                    println!("Declined; nothing was changed.");
+                    crate::exitcode::CANCELLED
+                }
+                Unmask::Impossible => {
+                    println!("Nothing was changed.");
+                    1
+                }
             })
         }
     }
@@ -1807,7 +1825,7 @@ pub fn select_target(ctx: &Ctx, installed: &[vdb::InstalledPkg], query: &str, p:
     let found = rebuild::matching_instances(installed, &q);
     match found.len() {
         0 => return Err(PortError::Precondition(format!("{} is not installed (port rebuild only works on installed packages)", q.cat_pn)).into()),
-        1 => Ok(found.into_iter().next().unwrap()),
+        1 => found.into_iter().next().ok_or_else(|| anyhow::anyhow!("internal: lost the match")),
         _ => {
             let labels: Vec<String> = found.iter().map(|t| t.label()).collect();
             pick_one(p, &format!("Several installed instances of {} match; choose one (or give a more specific atom):", q.cat_pn), &labels, &found)

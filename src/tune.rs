@@ -317,10 +317,9 @@ fn cpu_underused(r: &RunRecord) -> bool {
 }
 
 pub fn advise(runs: &[RunRecord], profile: Profile) -> Advice {
-    if runs.len() < MIN_RUNS {
+    let (true, Some(last)) = (runs.len() >= MIN_RUNS, runs.last()) else {
         return Advice::NotEnoughData { have: runs.len(), need: MIN_RUNS };
-    }
-    let last = runs.last().unwrap();
+    };
     let cpus = last.cpus.max(1);
     let ram_gib = last.ram_kb as f64 / 1024.0 / 1024.0;
     let cap = ((ram_gib / profile.gib_per_job()).floor() as u32).clamp(1, cpus);

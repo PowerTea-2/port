@@ -1,7 +1,7 @@
 //! Read-only startup checks run on worker threads with a per-task timeout.
 //! Whitelist only (see `Task`): nothing here touches the vdb, world file, distfiles, PKGDIR or any
 //! Portage lock, and no task may start a write-capable command (`is_read_only` guards every argv).
-//! Workers are plain threads that live only while `port` runs; a worker that panics or hangs yields
+//! Workers are plain threads that live only while `port` runs; a worker that hangs yields
 //! `Unavailable` and never affects the main operation. Not used before raw-emerge, passthroughs,
 //! --version, --help or completion. (Design note: `std::thread` rather than tokio: these are a handful
 //! of short blocking calls, so an async runtime would add a dependency without a benefit.)
@@ -106,7 +106,7 @@ fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fac
             }
         }
         Task::News => {
-            let argv = task.argv().unwrap();
+            let Some(argv) = task.argv() else { return unavailable("no command".into()) };
             if exec.which(&argv[0]).is_none() {
                 return unavailable("eselect not installed".into());
             }
@@ -144,7 +144,7 @@ fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fac
             Err(e) => unavailable(e.to_string()),
         },
         Task::Glsa => {
-            let argv = task.argv().unwrap();
+            let Some(argv) = task.argv() else { return unavailable("no command".into()) };
             if exec.which(&argv[0]).is_none() {
                 return unavailable("glsa-check not installed (app-portage/gentoolkit)".into());
             }
@@ -162,7 +162,9 @@ fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fac
 }
 
 /// Runs the whitelist in parallel. Returns one fact per task, in whitelist order. Never blocks
-/// longer than `timeout` plus a small margin: late or panicking workers become `Unavailable`.
+/// longer than `timeout` plus a small margin: every external call is bounded by `capture_timeout`.
+/// (Release builds use `panic = "abort"`, so a panicking worker ends the program; the panic hook
+/// restores the terminal. Workers therefore return errors as facts and never unwrap.)
 pub fn run_all(cfg: &Config, exec: &Executor, timeout: Duration) -> Vec<Fact> {
     run_tasks(&WHITELIST, cfg, exec, timeout)
 }
@@ -182,13 +184,9 @@ pub fn run_tasks(tasks: &[Task], cfg: &Config, exec: &Executor, timeout: Duratio
                     }
                 }
                 let t0 = Instant::now();
-                // every external call is bounded by `timeout` (capture_timeout); a panic is contained
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(t, cfg, exec, timeout)))
-                    .map(|mut f| {
-                        f.elapsed_ms = t0.elapsed().as_millis() as u64;
-                        f
-                    })
-                    .unwrap_or_else(|_| unavailable("unavailable"))
+                let mut f = run_task(t, cfg, exec, timeout);
+                f.elapsed_ms = t0.elapsed().as_millis() as u64;
+                f
             })
         })
         .collect();
@@ -341,12 +339,8 @@ pub fn spawn_all(cfg: &Config, exec: &Executor, timeout: Duration, state_dir: st
                 }
             }
             let t0 = Instant::now();
-            let fact = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_task(t, &cfg, &exec, timeout)))
-                .map(|mut f| {
-                    f.elapsed_ms = t0.elapsed().as_millis() as u64;
-                    f
-                })
-                .unwrap_or(Fact { task: t, state: State::Unavailable, detail: "unavailable".into(), count: None, elapsed_ms: 0, provisional: false });
+            let mut fact = run_task(t, &cfg, &exec, timeout);
+            fact.elapsed_ms = t0.elapsed().as_millis() as u64;
             if let Some(k) = &key {
                 // the inputs may have changed while the check ran: store under the key read before it
                 cache_store(&state, &fact, k, crate::runner::logging::now_secs_pub());

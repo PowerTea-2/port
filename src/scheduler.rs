@@ -146,7 +146,9 @@ pub fn run_all<'a, T: Send + 'a>(jobs: Vec<Job<'a, T>>) -> Vec<T> {
             }
         }
     });
-    out.into_iter().map(|o| o.expect("scheduled job panicked")).collect()
+    // Release builds abort on panic before this point; in debug/test builds a job's panic is the
+    // caller's bug and is reported as such.
+    out.into_iter().map(|o| o.expect("a scheduled job panicked (debug build)")).collect()
 }
 
 #[cfg(test)]

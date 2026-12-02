@@ -33,7 +33,9 @@ The overlay ebuild is `packaging/overlay/app-admin/port/port-0.4.0.ebuild` with 
 Measured (clean release build, 4 cores): `port` only: 53.5 s, 64 crates, 2.97 MB; full: 60.5 s, 97 crates,
 `port` 3.23 MB + `portui` 3.28 MB.
 
-Release profile: `opt-level=3`, fat LTO, 1 codegen unit, stripped, `panic=abort`.
+Release profile: `opt-level=3`, fat LTO, 1 codegen unit, stripped, `panic=abort` (a panic ends the
+program at once; the panic hook still restores the terminal, and background checks report failures as
+"unavailable" instead of panicking).
 Minimum Rust: 1.75.
 
 ## Usage

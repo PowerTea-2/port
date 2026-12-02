@@ -466,29 +466,36 @@ pub fn time_runs(argv: &[String], env: &[(String, String)], runs: usize) -> Resu
         let t0 = std::time::Instant::now();
         let child = c.spawn().map_err(|e| format!("cannot run {}: {e}", argv[0]))?;
         let pid = child.id() as libc::pid_t;
-        let (status, ru) = loop {
-            let mut status = 0;
-            // SAFETY: rusage is filled by wait4 for our own child.
-            let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-            let r = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut ru) };
-            if r == pid {
-                break (status, ru);
-            }
-            if r < 0 {
-                return Err(format!("wait4: {}", std::io::Error::last_os_error()));
-            }
-            if t0.elapsed() > std::time::Duration::from_secs(10) {
-                // SAFETY: our own child.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                    libc::waitpid(pid, &mut status, 0);
+        // A watchdog kills a run that takes longer than 10 s; the measuring thread blocks in wait4,
+        // so the end of the run is seen at once (polling added ~0.1 ms to every figure).
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let dog = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() && !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    // SAFETY: our own child, not reaped yet (`done` is set right after wait4).
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    return true;
                 }
-                return Err(format!("`{}` did not finish within 10 s (it may wait for input); give --bench-cmd", argv.join(" ")));
-            }
-            std::thread::sleep(std::time::Duration::from_micros(200));
+                false
+            })
         };
-        std::mem::forget(child); // reaped by wait4 above
+        let mut status = 0;
+        // SAFETY: rusage is filled by wait4 for our own child.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
         let wall = t0.elapsed().as_secs_f64() * 1000.0;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = tx.send(());
+        let killed = dog.join().unwrap_or(false);
+        if r != pid {
+            return Err(format!("wait4: {}", std::io::Error::last_os_error()));
+        }
+        if killed {
+            return Err(format!("`{}` did not finish within 10 s (it may wait for input); give --bench-cmd", argv.join(" ")));
+        }
+        std::mem::forget(child); // reaped by wait4 above
         if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
             return Err(format!("`{}` failed (status {status})", argv.join(" ")));
         }
@@ -746,7 +753,13 @@ fn pick(ctx: &Ctx, package: &str, name: &str, announce: bool) -> Result<i32> {
     let wf = Workflow {
         name: format!("Install variant {name} of {cp}"),
         invocation: format!("variant pick {cp} {name}"),
-        steps: vec![CommandStep::new(&format!("Install variant {name}"), "emerge", args).root().mode(RunMode::Progress).env(vec![("PKGDIR".into(), dir.display().to_string())])],
+        // The variant was built here by root into a root-only PKGDIR, so it carries no signature:
+        // a system that requires signed gpkgs (FEATURES=binpkg-request-signature) would refuse it.
+        steps: vec![CommandStep::new(&format!("Install variant {name}"), "emerge", args)
+            .root()
+            .mode(RunMode::Progress)
+            .env(vec![("PKGDIR".into(), dir.display().to_string()), ("FEATURES".into(), "-binpkg-request-signature".into())])
+            .note("Installing port's own local build: signature checks for binary packages are off for this one emerge only.")],
         stop_on_failure: true,
     };
     if !dry_run() {
@@ -815,6 +828,15 @@ pub fn cmd_drop(ctx: &Ctx, package: &str, name: Option<&str>, p: &mut dyn Prompt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_runs_and_failures() {
+        let st = time_runs(&["/bin/true".to_string()], &[], 3).unwrap();
+        assert_eq!(st.wall_ms.len(), 3);
+        assert!(st.wall_ms.iter().all(|w| *w > 0.0 && *w < 1000.0));
+        assert!(time_runs(&["/bin/false".to_string()], &[], 1).unwrap_err().contains("failed"));
+        assert!(time_runs(&["/nonexistent/x".to_string()], &[], 1).unwrap_err().contains("cannot run"));
+    }
 
     #[test]
     fn winner_needs_a_clear_margin() {
