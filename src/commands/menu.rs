@@ -5,12 +5,40 @@ pub(crate) fn words(p: &mut dyn Prompter, q: &str) -> Vec<String> {
     p.ask(q).ok().flatten().unwrap_or_default().split_whitespace().map(String::from).collect()
 }
 
+/// Asks which binary-package policy to use for this run; Enter keeps `current` (the config
+/// default, or what was chosen with B in portui).
+pub fn ask_binpkg(p: &mut dyn Prompter, current: BinpkgMode) -> Result<BinpkgMode> {
+    // portui shows the policy on the dashboard and changes it with B before anything runs
+    if crate::entry::frontend() == Frontend::Tui {
+        return Ok(current);
+    }
+    p.say("Binary packages:");
+    for (i, m) in BinpkgMode::ALL.iter().enumerate() {
+        p.say(&format!("  {}. {}{}", i + 1, m.describe(), if *m == current { "   <- current" } else { "" }));
+    }
+    loop {
+        let a = p.ask("Choose 1-5 (Enter keeps the current one): ")?.unwrap_or_default();
+        let a = a.trim();
+        if a.is_empty() {
+            return Ok(current);
+        }
+        match a.parse::<usize>() {
+            Ok(n) if (1..=BinpkgMode::ALL.len()).contains(&n) => return Ok(BinpkgMode::ALL[n - 1]),
+            _ => p.say("Enter a number from 1 to 5, or press Enter."),
+        }
+    }
+}
+
 pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: BinpkgMode) -> Result<i32> {
     match item {
-        MenuItem::Update => cmd_update(ctx, &UpdateArgs { bin: BinpkgArgs { binpkg: Some(bin), binpkg_only: None }, ..Default::default() }),
+        MenuItem::Update => {
+            let bin = ask_binpkg(p, bin)?;
+            cmd_update(ctx, &UpdateArgs { bin: BinpkgArgs { binpkg: Some(bin), binpkg_only: None }, ..Default::default() })
+        }
         MenuItem::Install => {
             let w = words(p, "Packages to install (names or atoms): ");
             if w.is_empty() { return Ok(0); }
+            let bin = ask_binpkg(p, bin)?;
             cmd_install(ctx, &w, false, false, bin, p)
         }
         MenuItem::Remove => {

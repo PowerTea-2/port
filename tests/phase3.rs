@@ -190,3 +190,14 @@ fn use_for_a_package_that_is_not_installed_combines_defaults_global_use_and_pack
     assert_eq!(w("sound"), Some(false), "global -sound beats the ebuild default");
     assert_eq!(w("nls"), Some(false));
 }
+
+#[test]
+fn install_menu_asks_for_the_binary_package_policy() {
+    use port_cli::config::BinpkgMode;
+    let mut s = answers(&["", "3", "x", "5"]);
+    assert_eq!(port_cli::commands::ask_binpkg(&mut s, BinpkgMode::Local).unwrap(), BinpkgMode::Local, "Enter keeps the current one");
+    assert_eq!(port_cli::commands::ask_binpkg(&mut s, BinpkgMode::Inherit).unwrap(), BinpkgMode::Remote);
+    assert_eq!(port_cli::commands::ask_binpkg(&mut s, BinpkgMode::Inherit).unwrap(), BinpkgMode::RemoteOnly, "a wrong answer asks again");
+    assert!(s.1.iter().any(|l| l.contains("--usepkgonly") && l.contains("no compiling")));
+    assert!(s.1.iter().any(|l| l.contains("<- current")));
+}
