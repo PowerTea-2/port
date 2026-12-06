@@ -269,7 +269,7 @@ pub fn append_run(path: &Path, r: &RunRecord) -> std::io::Result<()> {
     }
     let mut line = serde_json::to_string(r).map_err(|e| std::io::Error::other(e.to_string()))?;
     line.push('\n');
-    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+    crate::runner::permissions::open_append(path)?.write_all(line.as_bytes())
 }
 
 pub fn load_runs(path: &Path) -> Vec<RunRecord> {

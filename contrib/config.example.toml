@@ -2,8 +2,9 @@
 # Locations
 #   non-root : $XDG_CONFIG_HOME/port/config.toml or ~/.config/port/config.toml ($PORT_CONFIG, --config)
 #   under sudo: /etc/port/config.toml (root-owned, trusted), overlaid by the invoking user's
-#               ~/.config/port/config.toml or --config (UNTRUSTED: declarative keys only; [paths]
-#               values must be absolute, without "..", and under /etc, /var or /run). $PORT_CONFIG is ignored.
+#               ~/.config/port/config.toml or --config (UNTRUSTED: declarative keys only; its [paths]
+#               and [security] are ignored). $PORT_CONFIG is ignored. [security] sudo = "restricted"
+#               ignores the user config entirely.
 # Unknown keys (including anything command-like) are rejected.
 
 [ui]                          # all keys: allowed under sudo
@@ -72,7 +73,11 @@ collect = false               # opt-in telemetry for `port tune` (tuning.jsonl i
 [history]                     # allowed under sudo
 max_bytes = 4194304           # rotate history.jsonl -> history.jsonl.1 at this size
 
-# [paths]: from a user copy under sudo each value must be an absolute path under /etc, /var or /run.
+[security]                    # /etc/port/config.toml only (ignored in a user config)
+sudo = "full"                 # "full": every sudo user is trusted completely (raw-emerge, edit).
+                              # "restricted": under sudo, user configs are ignored and raw-emerge/edit are refused.
+
+# [paths]: machine paths; /etc/port/config.toml only under sudo (a user config's [paths] is ignored there).
 [paths]
 vdb = "/var/db/pkg"
 eix_cache = "/var/cache/eix/portage.eix"

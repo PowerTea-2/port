@@ -6,14 +6,6 @@ use std::path::{Path, PathBuf};
 /// System-wide, root-owned, trusted configuration.
 pub const SYSTEM_CONFIG: &str = "/etc/port/config.toml";
 
-/// Absolute, no `..`, and equal to or below /etc or /var.
-pub fn is_trusted_location(p: &Path) -> bool {
-    use std::path::Component;
-    p.is_absolute()
-        && !p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        && (p.starts_with("/etc") || p.starts_with("/var") || p.starts_with("/run"))
-}
-
 /// A trusted config must be owned by root and not writable by group or others.
 fn check_trusted_file(p: &Path) -> Result<(), PortError> {
     use std::os::unix::fs::MetadataExt;
@@ -378,9 +370,34 @@ impl Default for SchedulerConfig {
     }
 }
 
+/// Who sudo trusts. Only the root-owned system config may set this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SudoPolicy {
+    /// Every sudo user is trusted completely (raw-emerge and edit allowed).
+    #[default]
+    Full,
+    /// Under sudo: user configs are ignored, raw-emerge and edit are refused.
+    Restricted,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    pub sudo: SudoPolicy,
+}
+
+impl SecurityConfig {
+    /// True when `op` must be refused: restricted policy and running as root via sudo.
+    pub fn refuses_under_sudo(&self, euid: u32, sudo_user: bool) -> bool {
+        self.sudo == SudoPolicy::Restricted && euid == 0 && sudo_user
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub security: SecurityConfig,
     pub ui: UiConfig,
     pub update: UpdateConfig,
     pub resolver: ResolverConfig,
@@ -415,8 +432,8 @@ impl Config {
 
     /// Non-root: explicit path (`--config`), `$PORT_CONFIG`, or the default user path.
     /// Root (sudo): `/etc/port/config.toml` is trusted; the invoking user's config (or `--config`)
-    /// is untrusted input whose path-like keys must stay under /var/ or /etc/. `$PORT_CONFIG` and
-    /// `$XDG_CONFIG_HOME` are ignored for root: both are controlled by the invoking user.
+    /// is untrusted input: its `[paths]` are ignored and the rest is declarative only. `$PORT_CONFIG`
+    /// and `$XDG_CONFIG_HOME` are ignored for root: both are controlled by the invoking user.
     pub fn load(explicit: Option<&Path>) -> Result<Config, PortError> {
         #[allow(unused_mut)]
         let mut cfg = Self::load_inner(explicit)?;
@@ -481,13 +498,24 @@ impl Config {
                 Self::parse(&t).map_err(|e| PortError::Config(format!("{}: {}", sp.display(), e)))?;
             }
         }
+        let restricted = merged.get("security").and_then(|s| s.get("sudo")).and_then(|v| v.as_str()) == Some("restricted");
+        let user = if untrusted_user && restricted { None } else { user };
         if let Some((up, required)) = user {
             if let Some(t) = read(up, required)? {
-                let cfg = Self::parse(&t).map_err(|e| PortError::Config(format!("{}: {}", up.display(), e)))?;
+                let mut user_table = table(up, &t)?;
+                Self::parse(&t).map_err(|e| PortError::Config(format!("{}: {}", up.display(), e)))?;
                 if untrusted_user {
-                    cfg.validate_untrusted().map_err(|e| PortError::Config(format!("{}: {}", up.display(), e)))?;
+                    // Paths decide where root writes, security decides what sudo allows:
+                    // only the root-owned system config may set them.
+                    for section in ["paths", "security"] {
+                        if user_table.remove(section).is_some() {
+                            eprintln!("note: [{section}] in {} is ignored under sudo; set it in {SYSTEM_CONFIG}", up.display());
+                        }
+                    }
+                    let text = toml::to_string(&user_table).map_err(|e| PortError::Config(e.to_string()))?;
+                    Self::parse(&text)?.validate_untrusted().map_err(|e| PortError::Config(format!("{}: {}", up.display(), e)))?;
                 }
-                for (k, v) in table(up, &t)? {
+                for (k, v) in user_table {
                     match (merged.get_mut(&k), v) {
                         (Some(toml::Value::Table(a)), toml::Value::Table(b)) => a.extend(b),
                         (_, v) => {
@@ -502,46 +530,13 @@ impl Config {
     }
 
     /// Config read by a root process from a user-writable location is declarative only.
-    /// There are no command or executable keys (unknown keys are rejected at parse time), and
-    /// every path must be absolute, free of `..`, and under /var/ or /etc/.
+    /// There are no command or executable keys (unknown keys are rejected at parse time);
+    /// `[paths]` and `[security]` are dropped before this check; auto-applying unmasks is refused.
     pub fn validate_untrusted(&self) -> Result<(), PortError> {
-        let p = &self.paths;
-        let mut all: Vec<(&str, &Path)> = vec![
-            ("paths.vdb", &p.vdb),
-            ("paths.eix_cache", &p.eix_cache),
-            ("paths.repos_dir", &p.repos_dir),
-            ("paths.portage_tmpdir", &p.portage_tmpdir),
-            ("paths.emerge_log", &p.emerge_log),
-            ("paths.etc_dir", &p.etc_dir),
-            ("paths.preserved_libs_registry", &p.preserved_libs_registry),
-            ("paths.world_file", &p.world_file),
-            ("paths.mtimedb", &p.mtimedb),
-            ("paths.variants_dir", &p.variants_dir),
-            ("paths.distdir", &p.distdir),
-            ("paths.pkgdir", &p.pkgdir),
-            ("paths.log_dir", &p.log_dir),
-            ("paths.boot_dir", &p.boot_dir),
-            ("paths.src_dir", &p.src_dir),
-            ("paths.run_dir", &p.run_dir),
-        ];
-        if let Some(d) = &p.state_dir {
-            all.push(("paths.state_dir", d));
-        }
         if self.autounmask.auto_apply {
             return Err(PortError::Config(
                 "autounmask.auto_apply is not allowed in a user-writable config used under sudo (set it in /etc/port/config.toml)".into(),
             ));
-        }
-        let d = PathsConfig::default();
-        let defaults: [&Path; 2] = [&d.boot_dir, &d.src_dir];
-        for (key, path) in all {
-            // /boot and /usr/src are only listed by `clean --report`; their built-in defaults are fine.
-            if !is_trusted_location(path) && !defaults.contains(&path) {
-                return Err(PortError::Config(format!(
-                    "{key} = {} is not allowed in a user-writable config used under sudo (must be an absolute path under /var/ or /etc/)",
-                    path.display()
-                )));
-            }
         }
         Ok(())
     }
@@ -618,15 +613,44 @@ mod tests {
             std::fs::write(&f, text).unwrap();
             Config::load_layered(None, Some((&f, true)), true)
         };
-        assert!(load("[paths]\nstate_dir=\"/var/lib/port\"\n").is_ok());
-        for bad in ["state_dir=\"/home/u/state\"", "state_dir=\"relative\"", "state_dir=\"/var/../home/u\"", "emerge_log=\"/tmp/x\"", "etc_dir=\"/etc/../tmp\""] {
-            let e = load(&format!("[paths]\n{bad}\n")).unwrap_err().to_string();
-            assert!(e.contains("not allowed"), "{bad}: {e}");
+        // [paths] and [security] from a user config are ignored under sudo, whatever they say
+        for p in ["state_dir=\"/var/tmp/x\"", "state_dir=\"/home/u/state\"", "emerge_log=\"/tmp/x\"", "log_dir=\"/var/tmp/l\""] {
+            let c = load(&format!("[paths]\n{p}\n[ui]\ntheme=\"mono\"\n")).unwrap();
+            assert_eq!(c.paths, PathsConfig::default(), "{p}");
+            assert_eq!(c.ui.theme, "mono", "the rest still applies");
         }
+        assert_eq!(load("[security]\nsudo=\"full\"\n").unwrap().security, SecurityConfig::default());
+        // the same file is honoured for the user's own (non-root) runs
+        let own = Config::load_layered(None, Some((&f, true)), false).unwrap();
+        assert_eq!(own.security.sudo, SudoPolicy::Full);
+        std::fs::write(&f, "[paths]\nstate_dir=\"/home/u/state\"\n").unwrap();
+        let own = Config::load_layered(None, Some((&f, true)), false).unwrap();
+        assert_eq!(own.paths.state_dir.as_deref(), Some(Path::new("/home/u/state")));
         // command-like keys are unknown keys, rejected outright
         assert!(load("emerge_bin=\"/tmp/evil\"\n").is_err());
         assert!(load("[paths]\nemerge=\"/tmp/evil\"\n").is_err());
         assert!(load("[output]\nhook=\"rm -rf /\"\n").is_err());
+        assert!(load("[autounmask]\nauto_apply=true\n").is_err());
+    }
+
+    #[test]
+    fn restricted_sudo_ignores_user_config() {
+        let d = tempfile::tempdir().unwrap();
+        let (sys, usr) = (d.path().join("sys.toml"), d.path().join("usr.toml"));
+        std::fs::write(&sys, "[security]\nsudo=\"restricted\"\n").unwrap();
+        std::fs::write(&usr, "[ui]\ntheme=\"mono\"\n").unwrap();
+        let ok = |_: &Path| Ok(());
+        let c = Config::load_layered_checked(Some(&sys), Some((&usr, true)), true, &ok).unwrap();
+        assert_eq!(c.security.sudo, SudoPolicy::Restricted);
+        assert_ne!(c.ui.theme, "mono", "user config not read");
+        assert!(c.security.refuses_under_sudo(0, true));
+        assert!(!c.security.refuses_under_sudo(0, false), "plain root login");
+        assert!(!c.security.refuses_under_sudo(1000, true));
+        assert!(!SecurityConfig::default().refuses_under_sudo(0, true), "full is the default");
+        // full: the user config applies (minus paths/security)
+        std::fs::write(&sys, "[security]\nsudo=\"full\"\n").unwrap();
+        assert_eq!(Config::load_layered_checked(Some(&sys), Some((&usr, true)), true, &ok).unwrap().ui.theme, "mono");
+        assert!(Config::parse("[security]\nsudo=\"sometimes\"\n").is_err());
     }
 
     #[test]
@@ -661,16 +685,6 @@ mod tests {
         let text = include_str!("../contrib/config.example.toml");
         assert_eq!(Config::parse(text).unwrap(), Config::default());
         Config::parse(text).unwrap().validate_untrusted().unwrap();
-    }
-
-    #[test]
-    fn trusted_location_rules() {
-        for ok in ["/var/lib/port", "/etc", "/etc/portage", "/var/db/pkg", "/run/port"] {
-            assert!(is_trusted_location(Path::new(ok)), "{ok}");
-        }
-        for bad in ["/home/u", "/tmp/x", "/varnish", "/etcetera", "etc/x", "/var/../tmp"] {
-            assert!(!is_trusted_location(Path::new(bad)), "{bad}");
-        }
     }
 
     #[test]

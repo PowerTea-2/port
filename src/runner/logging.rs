@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -98,7 +98,7 @@ impl SessionLog {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
         let path = dir.join(format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{safe}.log"));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = crate::runner::permissions::open_append(&path)?;
         Ok(Self {
             file,
             path,

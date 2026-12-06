@@ -271,8 +271,9 @@ rather than copying it. The older `rebuilds.toml` is still read, never written.
 
 ### More commands
 
-`port stats` (totals from emerge.log), `port doctor` (environment check), `port edit <file>` (safe editor
-for `/etc/portage/*` under `/run/port/edit.lock`; `._cfg*` files are redirected to dispatch-conf),
+`port stats` (totals from emerge.log), `port doctor` (environment check), `sudo port edit <file>` (edits
+`/etc/portage/*` like sudoedit: your editor as you, then a diff and a y/N before root writes it; one edit at
+a time via `/run/port/edit.lock`; `._cfg*` files are redirected to dispatch-conf),
 `port security` (GLSA list, read-only), `port config check [FILE]` (offline validation), `port tip`,
 `port moo`, `port completions <shell>`, `port man`, and global `--dry-run` (previews, changes nothing,
 exit 0). In the dashboard `?` shows the keys; the mouse is optional (`[interface] mouse`), and Larry the
@@ -478,8 +479,16 @@ integration). Measured sampler cost: about 22 µs per sample in a debug build (o
   variable; fake-tool shims exist only with the `test-shims` cargo feature (tests).
 - Config: `/etc/port/config.toml` (root-owned, trusted) is overlaid by the invoking user's
   `~/.config/port/config.toml` (found via passwd for `$SUDO_USER`, or `--config`), which is untrusted:
-  declarative keys only, and every `[paths]` value must be an absolute path under `/etc` or `/var`
-  without `..`. `$PORT_CONFIG` and `$XDG_CONFIG_HOME` are ignored for root.
+  declarative keys only, and its `[paths]` and `[security]` are ignored (paths decide where root writes,
+  so they belong in `/etc/port/config.toml`; port prints a one-line note). `$PORT_CONFIG` and
+  `$XDG_CONFIG_HOME` are ignored for root. State and log files are opened without following symlinks.
+- `port edit` works like `sudoedit`: your editor runs as you on a private copy in `/tmp`, never as root;
+  port shows the diff and writes the file back only after you answer `y` (No keeps your copy and says where).
+- Who does sudo trust? `[security] sudo` in `/etc/port/config.toml`:
+  `"full"` (default) trusts every sudo user completely: `raw-emerge` passes anything to emerge (e.g.
+  `--config-root`), which is the same as root. `"restricted"` is for a sudoers rule limited to `port`:
+  under sudo, user configs are ignored and `raw-emerge` and `edit` are refused (a real root login still
+  has both).
 - Root state: journal in `/var/lib/port/`, session logs in `/var/log/port/` (separate from
   `emerge.log`); nothing is written into the invoking user's home. Non-root: `$XDG_STATE_HOME/port/`.
 - No `setuid`, no nested `sudo` from a root process, and no custom Portage lock check (`emerge` reports its

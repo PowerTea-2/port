@@ -82,7 +82,7 @@ struct Lock(std::fs::File);
 impl Lock {
     fn acquire(path: &Path, exclusive: bool) -> std::io::Result<Lock> {
         use std::os::unix::io::AsRawFd;
-        let f = std::fs::OpenOptions::new().create(true).append(true).open(lock_path(path))?;
+        let f = crate::runner::permissions::open_append(&lock_path(path))?;
         let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
         // SAFETY: the fd is valid for the lifetime of `f`; flock has no other preconditions.
         if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
@@ -115,7 +115,7 @@ pub fn append_with_limit(path: &Path, r: &Record, max_bytes: u64) -> std::io::Re
         rotate_if_needed(path, max_bytes)?;
     }
     let _l = Lock::acquire(path, false)?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = crate::runner::permissions::open_append(path)?;
     f.write_all(line.as_bytes())
 }
 

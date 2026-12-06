@@ -129,7 +129,7 @@ pub fn append(path: &Path, events: &[Event]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = crate::runner::permissions::open_append(path)?;
     for e in events {
         let mut line = serde_json::to_string(e).map_err(std::io::Error::other)?;
         line.push('\n');

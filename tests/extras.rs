@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use port_cli::commands::Ctx;
 use port_cli::config::Config;
-use port_cli::extras::{cmd_config_check, cmd_edit, cmd_security, doctor, resolve_edit_target};
+use port_cli::extras::{cmd_config_check, cmd_edit_with, cmd_security, doctor, resolve_edit_target};
 use port_cli::runner::executor::Executor;
 use port_cli::workflow::check::Level;
 use std::os::unix::fs::symlink;
@@ -50,7 +50,7 @@ fn edit_runs_the_editor_on_the_resolved_file_and_takes_a_lock() {
     std::env::remove_var("SUDO_EDITOR");
     std::env::remove_var("EDITOR");
     std::env::remove_var("VISUAL");
-    assert_eq!(cmd_edit(&ctx, "make.conf").unwrap(), 0);
+    assert_eq!(cmd_edit_with(&ctx, "make.conf", None, &mut answers(&[])).unwrap(), 0);
     let got = std::fs::read_to_string(d.path().join("edited")).unwrap();
     assert!(got.trim().ends_with("portage/make.conf"), "{got}");
     assert!(d.path().join("run/edit.lock").exists());
@@ -64,14 +64,86 @@ fn second_edit_is_refused_while_the_lock_is_held() {
     std::fs::create_dir_all(d.path().join("run")).unwrap();
     let held = std::fs::OpenOptions::new().create(true).append(true).open(d.path().join("run/edit.lock")).unwrap();
     assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-    assert!(cmd_edit(&ctx, "make.conf").unwrap_err().to_string().contains("already running"));
+    assert!(cmd_edit_with(&ctx, "make.conf", None, &mut answers(&[])).unwrap_err().to_string().contains("already running"));
 }
 
 #[test]
 fn edit_needs_root_with_the_exact_command() {
     let (_d, mut ctx) = env();
     ctx.euid = 1000;
-    assert!(cmd_edit(&ctx, "make.conf").unwrap_err().to_string().contains("sudo port edit make.conf"));
+    assert!(cmd_edit_with(&ctx, "make.conf", None, &mut answers(&[])).unwrap_err().to_string().contains("sudo port edit make.conf"));
+}
+
+/// The sudo user for the sudoedit-style tests: `nobody` when the tests run as root (a real
+/// privilege drop), else the current user (setuid to yourself needs no privilege).
+fn sudo_env() -> (tempfile::TempDir, Ctx, u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, ctx) = env();
+    let me = unsafe { libc::geteuid() };
+    let uid = if me == 0 { 65534 } else { me };
+    for p in [d.path().to_path_buf(), d.path().join("bin")] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bin = d.path().join("bin");
+    write_script(&bin, "cat", "exec /bin/cat \"$@\"");
+    write_script(&bin, "diff", "exec /usr/bin/diff \"$@\"");
+    write_script(&bin, "id", "exec /usr/bin/id \"$@\"");
+    for k in ["SUDO_EDITOR", "EDITOR", "VISUAL"] {
+        std::env::remove_var(k);
+    }
+    (d, ctx, uid)
+}
+
+#[test]
+fn edit_under_sudo_runs_the_editor_as_the_user_and_writes_back_after_yes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, ctx, uid) = sudo_env();
+    let conf = ctx.cfg.paths.etc_dir.join("portage/make.conf");
+    std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o640)).unwrap();
+    // the "editor" appends the uid it runs as to the file it was given
+    write_script(&d.path().join("bin"), "nano", "/usr/bin/id -u >> \"$1\"");
+    let mut p = answers(&["y"]);
+    assert_eq!(cmd_edit_with(&ctx, "make.conf", Some(uid), &mut p).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), format!("CFLAGS=\"-O2\"\n{uid}\n"), "edited as uid {uid}");
+    assert_eq!(std::fs::metadata(&conf).unwrap().permissions().mode() & 0o777, 0o640, "mode kept");
+    assert!(p.1.iter().any(|q| q.contains("Write these changes")), "{:?}", p.1);
+}
+
+#[test]
+fn edit_under_sudo_changes_nothing_on_no_unchanged_or_editor_failure() {
+    let (d, ctx, uid) = sudo_env();
+    let conf = ctx.cfg.paths.etc_dir.join("portage/make.conf");
+    let bin = d.path().join("bin");
+    write_script(&bin, "nano", "echo 'USE=\"x\"' >> \"$1\"");
+    assert_eq!(cmd_edit_with(&ctx, "make.conf", Some(uid), &mut answers(&["n"])).unwrap(), 4, "declined");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "CFLAGS=\"-O2\"\n");
+    write_script(&bin, "nano", "exit 0");
+    let mut p = answers(&[]);
+    assert_eq!(cmd_edit_with(&ctx, "make.conf", Some(uid), &mut p).unwrap(), 0, "unchanged");
+    assert!(p.1.is_empty(), "nothing to confirm: {:?}", p.1);
+    write_script(&bin, "nano", "echo junk >> \"$1\"; exit 3");
+    assert_eq!(cmd_edit_with(&ctx, "make.conf", Some(uid), &mut answers(&["y"])).unwrap(), 3, "editor failed");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "CFLAGS=\"-O2\"\n");
+}
+
+#[test]
+fn edit_under_sudo_can_create_a_new_file() {
+    let (d, ctx, uid) = sudo_env();
+    write_script(&d.path().join("bin"), "nano", "echo 'app-editors/vim minimal' > \"$1\"");
+    assert_eq!(cmd_edit_with(&ctx, "package.use/vim", Some(uid), &mut answers(&["yes"])).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(ctx.cfg.paths.etc_dir.join("portage/package.use/vim")).unwrap(), "app-editors/vim minimal\n");
+}
+
+#[test]
+fn restricted_sudo_policy_refuses_edit_and_raw_emerge_under_sudo() {
+    use port_cli::config::SudoPolicy;
+    let (d, mut ctx, uid) = sudo_env();
+    ctx.cfg.security.sudo = SudoPolicy::Restricted;
+    write_script(&d.path().join("bin"), "nano", "exit 0");
+    let e = cmd_edit_with(&ctx, "make.conf", Some(uid), &mut answers(&[])).unwrap_err().to_string();
+    assert!(e.contains("restricted"), "{e}");
+    assert_eq!(cmd_edit_with(&ctx, "make.conf", None, &mut answers(&[])).unwrap(), 0, "a real root login is not sudo");
+    assert!(ctx.cfg.security.refuses_under_sudo(0, true));
 }
 
 #[test]

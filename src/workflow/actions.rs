@@ -30,7 +30,7 @@ pub fn append(path: &Path, a: &Action) -> std::io::Result<()> {
     }
     let mut line = serde_json::to_string(a).map_err(std::io::Error::other)?;
     line.push('\n');
-    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+    crate::runner::permissions::open_append(path)?.write_all(line.as_bytes())
 }
 
 pub fn load(path: &Path) -> Vec<Action> {

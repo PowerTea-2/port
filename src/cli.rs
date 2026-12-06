@@ -78,7 +78,7 @@ pub enum Command {
         #[arg(long, requires = "report")]
         log: Option<std::path::PathBuf>,
     },
-    /// Edit a file under /etc/portage with your editor, under a lock (needs root)
+    /// Edit a file under /etc/portage like sudoedit: your editor as you, then a diff and y/N (needs root)
     Edit { file: String },
     /// List GLSA security advisories affecting this system (read-only)
     Security,

@@ -225,6 +225,14 @@ pub fn cmd_raw_emerge(ctx: &Ctx, args: &[String]) -> Result<i32> {
 /// Passthrough with a safety look first: notes and warnings go to stderr; dangerous combinations
 /// need a typed `yes` (and are refused when there is no one to answer).
 pub fn cmd_raw_emerge_with(ctx: &Ctx, args: &[String], p: &mut dyn Prompter) -> Result<i32> {
+    let sudo = crate::notify::invoking_uid(std::env::var("SUDO_UID").ok().as_deref()).is_some();
+    if ctx.cfg.security.refuses_under_sudo(ctx.euid, sudo) {
+        return Err(crate::errors::PortError::Precondition(format!(
+            "`port raw-emerge` is turned off under sudo ([security] sudo = \"restricted\" in {}); use the port commands, or run emerge as root directly",
+            crate::config::SYSTEM_CONFIG
+        ))
+        .into());
+    }
     require_tool(&ctx.exec, "emerge", "Portage is required.")?;
     let a = crate::emerge_guard::assess(args, ctx.cfg.behavior.auto_ask);
     for n in &a.notes {

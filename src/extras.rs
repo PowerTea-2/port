@@ -329,24 +329,146 @@ fn lock_edit(dir: &Path) -> Result<EditLock, PortError> {
 }
 
 pub fn cmd_edit(ctx: &Ctx, name: &str) -> Result<i32> {
+    let user = if ctx.euid == 0 { crate::notify::invoking_uid(std::env::var("SUDO_UID").ok().as_deref()) } else { None };
+    cmd_edit_with(ctx, name, user, &mut crate::resolver::selection::StdioPrompter)
+}
+
+/// `user`: who ran `sudo` (None for a real root login). Works like `sudoedit`: your editor runs as
+/// you on a private copy, never as root; port then shows the diff and, after a yes, writes it back.
+pub fn cmd_edit_with(ctx: &Ctx, name: &str, user: Option<u32>, p: &mut dyn crate::resolver::selection::Prompter) -> Result<i32> {
     crate::runner::permissions::require_root(ctx.euid, "edit", &format!("edit {name}"))?;
+    if ctx.cfg.security.refuses_under_sudo(ctx.euid, user.is_some()) {
+        return Err(PortError::Precondition(format!("`port edit` is turned off under sudo ([security] sudo = \"restricted\" in {})", crate::config::SYSTEM_CONFIG)).into());
+    }
     let target = resolve_edit_target(&ctx.cfg.paths.etc_dir, name)?;
     if crate::commands::dry_run() {
         println!("Dry run: would edit {}", target.display());
         return Ok(0);
     }
     let _lock = lock_edit(&ctx.cfg.paths.run_dir)?;
+    let (prog, mut args) = find_editor(ctx)?;
+    let Some(uid) = user else {
+        args.push(target.display().to_string());
+        return Ok(ctx.exec.run_inherit(&prog, &args)?.code());
+    };
+    let before = match std::fs::read(&target) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(PortError::Precondition(format!("{}: {e}", target.display())).into()),
+    };
+    let gid = crate::runner::permissions::primary_gid(uid).unwrap_or(uid);
+    let file_name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let (dir, copy) = private_copy(uid, gid, &file_name, &before).map_err(|e| PortError::Precondition(format!("making a private copy: {e}")))?;
+    args.push(copy.display().to_string());
+    let code = run_as(ctx, &prog, &args, uid, gid)?;
+    if code != 0 {
+        println!("The editor exited with {code}; {} was not changed. Your copy: {}", target.display(), copy.display());
+        return Ok(code);
+    }
+    let after = crate::patches::read_bytes_as(ctx, Some(uid), &copy)?;
+    if after == before {
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("No changes; {} left as it was.", target.display());
+        return Ok(0);
+    }
+    show_diff(ctx, &target, &after);
+    if !crate::resolver::selection::confirm(p, &format!("Write these changes to {}? [y/N] ", target.display()))? {
+        println!("Not written. Your edited copy is kept at {}", copy.display());
+        return Ok(crate::exitcode::CANCELLED);
+    }
+    write_back(&target, &after).map_err(|e| PortError::Precondition(format!("writing {}: {e}", target.display())))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::maint::record(ctx, "edit", &target.display().to_string(), 0);
+    println!("Saved {}.", target.display());
+    Ok(0)
+}
+
+/// The first editor from `editor_candidates` that exists in the system directories.
+fn find_editor(ctx: &Ctx) -> Result<(String, Vec<String>), PortError> {
     for cand in editor_candidates(&|k| std::env::var(k).ok()) {
         let Ok(parts) = shell_words::split(&cand) else { continue };
         let Some((prog, args)) = parts.split_first() else { continue };
-        if ctx.exec.which(prog).is_none() {
-            continue;
+        if ctx.exec.which(prog).is_some() {
+            return Ok((prog.clone(), args.to_vec()));
         }
-        let mut a: Vec<String> = args.to_vec();
-        a.push(target.display().to_string());
-        return Ok(ctx.exec.run_inherit(prog, &a)?.code());
     }
-    Err(PortError::Precondition("no usable editor found (tried $SUDO_EDITOR, $EDITOR, $VISUAL, nano, vi)".into()).into())
+    Err(PortError::Precondition("no usable editor found (tried $SUDO_EDITOR, $EDITOR, $VISUAL, nano, vi)".into()))
+}
+
+/// A fresh 0700 directory in /tmp holding a 0600 copy of `content`, both owned by `uid`.
+fn private_copy(uid: u32, gid: u32, name: &str, content: &[u8]) -> std::io::Result<(PathBuf, PathBuf)> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let mut n = 0u32;
+    let dir = loop {
+        let d = Path::new("/tmp").join(format!("port-edit-{}-{}", std::process::id(), nanos.wrapping_add(n)));
+        match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+            Ok(()) => break d,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let file = dir.join(name);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?;
+    f.write_all(content)?;
+    std::os::unix::fs::chown(&file, Some(uid), Some(gid))?;
+    std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+    Ok((dir, file))
+}
+
+/// Runs the editor as `uid` with the terminal inherited (port ignores SIGINT meanwhile).
+fn run_as(ctx: &Ctx, prog: &str, args: &[String], uid: u32, gid: u32) -> Result<i32, PortError> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = ctx.exec.command_for(prog, args).map_err(|e| PortError::Precondition(e.to_string()))?;
+    cmd.uid(uid).gid(gid);
+    // SAFETY: getpwuid returns static storage or null; read immediately.
+    let pw = unsafe { libc::getpwuid(uid) };
+    if !pw.is_null() {
+        // SAFETY: pw is non-null and pw_dir is a C string.
+        let home = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
+        cmd.env("HOME", <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(home.to_bytes()));
+    }
+    // SAFETY: signal() with SIG_IGN/restore is process-local.
+    let prev = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let res = cmd.status();
+    unsafe {
+        libc::signal(libc::SIGINT, prev);
+    }
+    let st = res.map_err(|e| PortError::Precondition(format!("{prog}: {e}")))?;
+    Ok(crate::runner::executor::RunOutcome::from_status(st).code())
+}
+
+/// `diff -u` of the file against the edited text (fed on stdin, so root never opens your copy).
+fn show_diff(ctx: &Ctx, target: &Path, after: &[u8]) {
+    use std::io::Write;
+    let old = if target.exists() { target.display().to_string() } else { "/dev/null".into() };
+    let t = target.display().to_string();
+    let args: Vec<String> = vec!["-u".into(), "--label".into(), t.clone(), "--label".into(), format!("{t} (edited)"), old, "-".into()];
+    let Ok(mut cmd) = ctx.exec.command_for("diff", &args) else {
+        println!("(diff is not installed; the change is not shown)");
+        return;
+    };
+    let Ok(mut child) = cmd.stdin(std::process::Stdio::piped()).spawn() else { return };
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(after);
+    }
+    let _ = child.wait();
+}
+
+/// Replaces `target` atomically (temp file in the same directory, then rename), keeping its mode.
+fn write_back(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = std::fs::metadata(target).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = target.with_file_name(format!(".{name}.port-edit"));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(&tmp, target)
 }
 
 /* ---------------- security ---------------- */
@@ -376,6 +498,10 @@ pub fn cmd_config_check(file: Option<&Path>) -> Result<i32> {
     match cfg.validate_untrusted() {
         Ok(()) => println!("{}: valid (also acceptable as a user config under sudo)", p.display()),
         Err(e) => println!("{}: valid, but NOT acceptable as a user config under sudo: {e}", p.display()),
+    }
+    let table: toml::Table = toml::from_str(&text).unwrap_or_default();
+    for section in ["paths", "security"].into_iter().filter(|s| table.contains_key(*s)) {
+        println!("note: [{section}] applies to your own runs only; under sudo it is ignored (set it in {})", crate::config::SYSTEM_CONFIG);
     }
     Ok(0)
 }

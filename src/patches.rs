@@ -82,8 +82,14 @@ pub fn next_name(dir: &Path, source: &Path) -> String {
 /// a file that person could not read. The kernel decides: `cat` runs as that user (primary group,
 /// no supplementary groups); without sudo the file is read directly.
 pub fn read_as_invoking_user(ctx: &Ctx, file: &Path) -> Result<String, PortError> {
-    let too_big = || PortError::Precondition(format!("{} is larger than 2 MiB; that is not a patch port will place", file.display()));
     let user = if ctx.euid == 0 { crate::notify::invoking_uid(std::env::var("SUDO_UID").ok().as_deref()) } else { None };
+    let bytes = read_bytes_as(ctx, user, file)?;
+    String::from_utf8(bytes).map_err(|_| PortError::Precondition(format!("{} is not text; a patch must be text", file.display())))
+}
+
+/// Reads `file` (at most 2 MiB) as `user` (`cat` runs as that uid), or directly when `user` is None.
+pub fn read_bytes_as(ctx: &Ctx, user: Option<u32>, file: &Path) -> Result<Vec<u8>, PortError> {
+    let too_big = || PortError::Precondition(format!("{} is larger than 2 MiB", file.display()));
     let bytes = match user {
         None => {
             let meta = std::fs::metadata(file).map_err(|e| PortError::Precondition(format!("{}: {e}", file.display())))?;
@@ -113,7 +119,7 @@ pub fn read_as_invoking_user(ctx: &Ctx, file: &Path) -> Result<String, PortError
             out.stdout
         }
     };
-    String::from_utf8(bytes).map_err(|_| PortError::Precondition(format!("{} is not text; a patch must be text", file.display())))
+    Ok(bytes)
 }
 
 fn record(ctx: &Ctx, cmd: &str, detail: &str, code: i32) {
