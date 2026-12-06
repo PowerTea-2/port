@@ -15,7 +15,7 @@ eix candidates: 74
   app-vim/apkbuild-vim  20210911::guru  [testing (~arch)]
   app-vim/editorconfig-vim  1.2.1::gentoo  [available]
   app-vim/gemini-vim  20210923::guru  [testing (~arch)]
-  app-vim/kotlin-vim  20220627::guru  [testing (~arch)]
+  app-vim/kotlin-vim  20221230::guru  [testing (~arch)]
   app-vim/rust-vim  1_pre20210215::gentoo  [testing (~arch)]
   app-vim/salt-vim  20151119::gentoo  [available]
   app-vim/vim-addon-mw-utils  20121105::gentoo  [available]

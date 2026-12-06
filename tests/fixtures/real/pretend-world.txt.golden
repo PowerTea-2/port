@@ -1,2 +1,5 @@
 autounmask changes: 0
-plan entries: 0 (complete: true)
+plan entries: 3 (complete: true)
+  [ebuild   R    ] net-libs/webkit-gtk-2.54.3-r410 (net-libs/webkit-gtk)
+  [ebuild     U  ] media-video/mpv-0.42.0 (media-video/mpv)
+  [ebuild  NS    ] net-libs/webkit-gtk-2.54.3-r600 (net-libs/webkit-gtk)

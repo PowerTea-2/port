@@ -9,5 +9,6 @@ compares a summary with `<file>.golden`.
     UPDATE_GOLDEN=1 cargo test --features test-shims --test real_fixtures
     git diff tests/fixtures/real   # review, then commit
 
-Status: empty until the first capture is committed. Everything else in the test suite uses
-mock `emerge`/`eix` and synthetic fixtures (`tests/fixtures/*.txt`, `tests/fixtures/buildfail/`).
+Status: captured 2026-12-07 on Portage 3.0.83 with a non-empty @world plan (reinstall, upgrade, new
+slot; the golden lists every parsed entry). Still synthetic: blockers, slot conflicts and failed build
+logs (`CAPTURE_BLOCKER`, `CAPTURE_SLOT`, `CAPTURE_BUILDLOG` when one happens).

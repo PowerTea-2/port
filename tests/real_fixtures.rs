@@ -59,7 +59,10 @@ fn summarise(name: &str, body: &str) -> String {
         out.push(format!("autounmask changes: {}", changes.len()));
         out.extend(changes.iter().map(|c| format!("  {:?} {}", c.kind, c.entry)));
         match preview::parse(body) {
-            Ok(p) => out.push(format!("plan entries: {} (complete: {})", p.entries.len(), p.complete)),
+            Ok(p) => {
+                out.push(format!("plan entries: {} (complete: {})", p.entries.len(), p.complete));
+                out.extend(p.entries.iter().map(|e| format!("  [{}] {} ({})", e.tag, e.cpv, e.cat_pn)));
+            }
             Err(e) => out.push(format!("plan: not parsed ({})", e.reason)),
         }
         for d in diagnose::analyze(&ls, &[]) {

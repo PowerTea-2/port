@@ -3,6 +3,6 @@ variables: 7
   DISTDIR=/var/cache/distfiles
   EMERGE_DEFAULT_OPTS=--with-bdeps=y --usepkg-exclude 'media-libs/mesa llvm-core/llvm llvm-core/clang sys-devel/gcc sys-kernel/gentoo-sources media-video/ffmpeg'
   FEATURES=assume-digests binpkg-docompress binpkg-dostrip binpkg-logs binpkg-multi-instance buildpkg-live cgroup clean-logs compress-index config-protect-if-modified distlocks downgrade-backup ebuild-locks fixlafiles ipc-sandbox merge-sync merge-wait multilib-strict network-sandbox news observability parallel-fetch pid-sandbox pkgdir-index-trusted preserve-libs protect-owned qa-unresolved-soname-deps sandbox split-log strict unknown-features-warn unmerge-backup unmerge-logs unmerge-orphans userfetch userpriv usersandbox usersync xattr
-  MAKEOPTS=-j12
+  MAKEOPTS=-j6
   PKGDIR=/var/cache/binpkgs
   PORTAGE_TMPDIR=/var/tmp
