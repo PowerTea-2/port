@@ -66,6 +66,22 @@ will not offer it.
 **Is a resident Python helper (2.7) needed?** No. The remaining slow paths are Portage's own work
 (`emerge --pretend`, `glsa-check`), now cached by input; everything port answers itself is under 65 ms.
 
+## Real machine (2026-12-06, `contrib/measure-search.sh`)
+
+Ryzen 5 5500, 1,199 installed packages, eix 0.36.9, hyperfine medians of 10 runs.
+
+| | ms |
+| :-- | --: |
+| `port check` | 8.0 |
+| `port orphans` | 27.6 |
+| `port __packages fi` (what Tab runs) | 53.1 |
+| `port search vim` | 63.1 |
+| `port updates` (`eix -u` alone: 229) | 231.8 |
+
+One eix process for search (`-s q -o -f -s q`) instead of two in parallel: slower for every query
+(vim 41.4 → 46.8, llvm 36.3 → 40.8, firefox 35.4 → 38.1, qt 41.3 → 50.1 ms) and one package fewer for
+`qt` (343 vs 344). Search keeps two processes.
+
 ## Latest run
 
 <!-- latest-run -->

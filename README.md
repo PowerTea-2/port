@@ -62,7 +62,7 @@ sudo port emerge nvim         # eix-resolved; ambiguity -> numbered selection
 sudo port install firefox mpv # one transaction
 sudo port remove firefox      # --deselect, then depclean of exactly that atom (--deselect-only)
 port search llvm
-port updates                  # installed packages with a newer version (eix, ~50 ms; approximate)
+port updates                  # installed packages with a newer version (one eix -u, ~0.2 s; approximate)
 port orphans                  # packages nothing needs: a preview of depclean, with why
 port size [--top N]           # biggest installed packages, total per repository
 port etc                      # pending ._cfg* config updates with a diff each (sudo: then dispatch-conf)
@@ -225,8 +225,8 @@ ready `package.use` line), circular dependencies, fetch failures and fetch restr
 
 ### Quick answers: updates and orphans
 
-`port updates` lists installed packages with a newer installable version from one `eix -u` (about 50 ms
-instead of a full `emerge --pretend`). It compares versions only, so USE changes and rebuilds are not in it;
+`port updates` lists installed packages with a newer installable version from one `eix -u` (about 0.2 s
+instead of a 13 s `emerge --pretend`). It compares versions only, so USE changes and rebuilds are not in it;
 `port update --pretend` stays the exact plan. The dashboard shows the count ("Updates: 5 available").
 
 `port orphans` lists installed packages that are not in @world or @system (read from the profile) and that

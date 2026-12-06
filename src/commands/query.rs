@@ -586,7 +586,7 @@ pub fn updates_from(cands: &[crate::backend::eix::Candidate]) -> Vec<Update> {
         .collect()
 }
 
-/// `port updates`: one `eix -u` (about 50 ms) instead of a full `emerge --pretend`. Approximate:
+/// `port updates`: one `eix -u` (about 0.2 s) instead of a full `emerge --pretend`. Approximate:
 /// versions only, no USE changes or rebuilds; says so.
 pub fn cmd_updates(ctx: &Ctx) -> Result<i32> {
     eix_ready(ctx)?;

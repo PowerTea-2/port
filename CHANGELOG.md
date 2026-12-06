@@ -21,7 +21,7 @@
 - The deprecated `ptui` alias is removed (`install.sh` removes an old symlink).
 
 ### Added
-- `port updates`: installed packages with a newer version from one `eix -u` (~50 ms; approximate); the
+- `port updates`: installed packages with a newer version from one `eix -u` (~0.2 s; approximate); the
   dashboard shows the count. Menu: "Available updates".
 - `port etc`: pending `._cfg*` updates with a diff each; as root then dispatch-conf after a yes.
 - `port size [--top N]`: biggest installed packages and the total per repository (vdb only).
