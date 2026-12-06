@@ -1,0 +1,40 @@
+# Changelog
+
+## 0.5.0 (unreleased)
+
+### Security
+- Under sudo, a user config's `[paths]` and `[security]` are ignored (paths decide where root writes;
+  they belong in `/etc/port/config.toml`). Fixes root appending to a symlink planted in `/var/tmp`.
+- State, journal and log files are opened without following symlinks.
+- `port edit` works like `sudoedit`: the editor runs as you on a private copy, then port shows the diff
+  and writes back after `y`.
+- `[security] sudo = "full" | "restricted"` (system config only). Restricted: user configs ignored under
+  sudo; `raw-emerge` and `edit` refused under sudo.
+- Package arguments validated everywhere; patch paths contained; patches read with your own rights.
+
+### Packaging
+- Ebuild renamed to `port-0.5.0.ebuild`; fetches the `v0.5.0` tag from GitHub; `CRATES` regenerated
+  (`contrib/update-crates.sh`) and checked by a test; `optfeature` hints for eix, gentoolkit,
+  cpuid2cpuflags and emlop.
+- The deprecated `ptui` alias is removed (`install.sh` removes an old symlink).
+
+### Added
+- `port install --binpkg` and the menu's Install/Update ask for the binary package policy.
+- Variant builds (`port variant`): flag wizard per variant, built-in comparison (time, memory, size), keep one.
+- User patches (`port patch add/list/remove`).
+- `port resume`, `fetch`, `overlay`, `use`, `cpuflags`, `clean --deep`, action journal.
+
+### Changed
+- Faster everyday commands (native vdb reads, incremental emerge.log, input-keyed caches, pretend cache).
+- Quiet sync and eix refresh: failures summarised in a short list instead of a flood.
+- Plain menu loops until you quit; live status for quiet steps.
+
+### Fixed
+- No panicking paths in normal use; exact benchmark timing; declining a prompt exits 4.
+
+## 0.4.0 (2026-12-01)
+- Split into `port` (plain command line) and `portui` (full-screen dashboard).
+- Smarter autounmask (marked, journaled, revertible blocks), failure diagnosis and retries.
+
+## 0.3.2
+- Baseline imported.

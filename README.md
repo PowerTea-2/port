@@ -33,12 +33,12 @@ Two programs, one set of commands:
   actions it runs use the compact install screen, and `portui rebuild` the flag wizard. Every `port`
   subcommand works as `portui <subcommand>` too.
 
-`ptui` (the old alias) is installed as a symlink to `portui` for this release and prints a deprecation
-note. `install.sh` installs both binaries (or only `port` when built without `tui`), their man pages and
+`install.sh` installs both binaries (or only `port` when built without `tui`), their man pages and
 bash/zsh/fish completions. It refuses to overwrite an unrelated `port` in PATH, shows its resolved path
 and owning package (`qfile`/`equery belongs`) and suggests an alternative prefix.
-The overlay ebuild is `packaging/overlay/app-admin/port/port-0.4.0.ebuild` with a `+tui` USE flag
-(fill `CRATES` with `pycargoebuild`; not tested against a Gentoo tree).
+The overlay ebuild is `packaging/overlay/app-admin/port/port-0.5.0.ebuild` with a `+tui` USE flag. It
+fetches the `v0.5.0` tag from GitHub; `contrib/update-crates.sh` refreshes its `CRATES` from `Cargo.lock`
+(a test fails when they differ). Optional tools are listed by `optfeature` after install.
 
 Measured (clean release build, 4 cores): `port` only: 53.5 s, 64 crates, 2.97 MB; full: 60.5 s, 97 crates,
 `port` 3.23 MB + `portui` 3.28 MB.

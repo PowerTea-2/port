@@ -45,13 +45,12 @@ if [ -x "$REL/portui" ]; then
     install -Dm755 "$REL/portui" "$PREFIX/bin/portui"
     echo "Installed $PREFIX/bin/portui (dashboard)"
     extras portui
-    # deprecated alias for one release; replaces an old ptui binary from earlier installs
-    ln -sf portui "$PREFIX/bin/ptui" && echo "Linked $PREFIX/bin/ptui -> portui (deprecated)"
 else
     echo "portui not built (port only). Build it with: cargo build --release"
-    if [ -L "$PREFIX/bin/ptui" ] || [ -e "$PREFIX/bin/ptui" ]; then
-        echo "note: an old $PREFIX/bin/ptui remains from an earlier install" >&2
-    fi
+fi
+# the old `ptui` alias was removed in 0.5.0
+if [ -L "$PREFIX/bin/ptui" ] && [ "$(readlink "$PREFIX/bin/ptui")" = portui ]; then
+    rm -f "$PREFIX/bin/ptui" && echo "Removed the old $PREFIX/bin/ptui alias (run portui)"
 fi
 first="$(command -v port 2>/dev/null || true)"
 if [ -n "$first" ] && [ "$(readlink -f "$first")" != "$(readlink -f "$DEST")" ]; then

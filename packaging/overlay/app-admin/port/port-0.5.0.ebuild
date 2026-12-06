@@ -1,7 +1,7 @@
 # Copyright 2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
-# TEMPLATE for a personal overlay or GURU: set SRC_URI to wherever you host the release tarball
-# (nothing is fetched by port itself), then `pycargoebuild` can refresh CRATES from Cargo.lock.
+# For a personal overlay or GURU. SRC_URI is GitHub's archive of the v${PV} tag (the repository
+# must be public for Portage to fetch it). CRATES: run contrib/update-crates.sh after Cargo.lock changes.
 
 EAPI=8
 
@@ -12,7 +12,7 @@ CRATES="
 	anstyle-parse-0.2.7
 	anstyle-query-1.1.5
 	anstyle-wincon-3.0.11
-	anyhow-1.0.86
+	anyhow-1.0.105
 	autocfg-1.5.1
 	bit-set-0.5.3
 	bit-vec-0.6.3
@@ -67,7 +67,7 @@ CRATES="
 	parking_lot-0.12.5
 	parking_lot_core-0.9.12
 	paste-1.0.15
-	pin-project-lite-0.2.18
+	pin-project-lite-0.2.19
 	pin-utils-0.1.1
 	portable-pty-0.8.1
 	ppv-lite86-0.2.21
@@ -120,7 +120,7 @@ CRATES="
 	tracing-0.1.40
 	tracing-attributes-0.1.31
 	tracing-core-0.1.36
-	tracing-subscriber-0.3.18
+	tracing-subscriber-0.3.23
 	unarray-0.1.4
 	unicode-ident-1.0.27
 	unicode-segmentation-1.11.0
@@ -160,12 +160,12 @@ CRATES="
 	zerocopy-derive-0.8.27
 "
 
-inherit cargo shell-completion
+inherit cargo optfeature shell-completion
 
 DESCRIPTION="Friendly Portage frontend: plain CLI (port) and full-screen dashboard (portui)"
-HOMEPAGE="https://example.invalid/port"
+HOMEPAGE="https://github.com/PowerTea-2/port"
 SRC_URI="
-	https://example.invalid/port/${P}.tar.gz
+	https://github.com/PowerTea-2/port/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz
 	${CARGO_CRATE_URIS}
 "
 
@@ -179,8 +179,6 @@ IUSE="+tui"
 RDEPEND="
 	sys-apps/portage
 "
-# optional at run time: app-portage/eix (search, fuzzy names), app-portage/gentoolkit (glsa-check,
-# equery for packages that are not installed), app-portage/portage-utils, sys-process/emlop
 BDEPEND=">=virtual/rust-1.75"
 
 QA_FLAGS_IGNORED="usr/bin/port usr/bin/portui"
@@ -208,11 +206,13 @@ src_install() {
 		"${ED}/usr/bin/${b}" completions fish > "${T}/${b}.fish" || die
 		newfishcomp "${T}/${b}.fish" "${b}.fish"
 	done
-	# deprecated alias, kept for one release
-	use tui && dosym portui /usr/bin/ptui
 }
 
 pkg_postinst() {
 	elog "port is the plain command line; it never opens a full-screen interface (safe in cron)."
-	use tui && elog "portui is the dashboard. 'ptui' still works for this release but is deprecated."
+	use tui && elog "portui is the dashboard (the old 'ptui' alias is gone; run portui)."
+	optfeature "fast search, fuzzy names and 'port updates'" app-portage/eix
+	optfeature "'port security' (glsa-check) and details of packages that are not installed" app-portage/gentoolkit
+	optfeature "'port cpuflags'" app-portage/cpuid2cpuflags
+	optfeature "history with durations from emlop" app-portage/emlop
 }

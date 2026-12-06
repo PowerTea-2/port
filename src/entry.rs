@@ -67,9 +67,6 @@ pub fn run(f: Frontend) -> ExitCode {
     crate::ui::install_panic_hook();
     crate::runner::signals::install();
     init_logging();
-    if f == Frontend::Tui && std::env::args().next().is_some_and(|a| a.ends_with("ptui")) {
-        eprintln!("portui: `ptui` is deprecated and will be removed in the next release; run `portui`");
-    }
     let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&command().get_matches()) {
         Ok(c) => c,
         Err(e) => e.exit(),
