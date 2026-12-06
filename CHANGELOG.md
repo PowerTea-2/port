@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-06)
 
 ### Security
 - Under sudo, a user config's `[paths]` and `[security]` are ignored (paths decide where root writes;

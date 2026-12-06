@@ -520,7 +520,7 @@ integration). Measured sampler cost: about 22 µs per sample in a debug build (o
   under sudo, user configs are ignored and `raw-emerge` and `edit` are refused (a real root login still
   has both).
 - Root state: journal in `/var/lib/port/`, session logs in `/var/log/port/` (separate from
-  `emerge.log`); nothing is written into the invoking user's home. Non-root: `$XDG_STATE_HOME/port/`.
+  `emerge.log`; the newest `[output] keep_session_logs` are kept, 100 by default); journals rotate; nothing is written into the invoking user's home. Non-root: `$XDG_STATE_HOME/port/`.
 - No `setuid`, no nested `sudo` from a root process, and no custom Portage lock check (`emerge` reports its
   own lock failure). The only place `port` names `sudo`/`doas` is dashboard elevation (below).
 
@@ -599,6 +599,7 @@ auto_select_exact = true
 [output]
 quiet_build = true
 save_session_logs = true
+keep_session_logs = 100         # newest N session logs kept; 0 keeps all
 timestamps = true
 [behavior]
 stop_on_failure = true
