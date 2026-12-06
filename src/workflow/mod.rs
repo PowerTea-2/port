@@ -11,6 +11,7 @@ pub mod group;
 pub mod history;
 pub mod install;
 pub mod journal;
+pub mod orphans;
 pub mod preview;
 pub mod pretend_cache;
 pub mod rebuild;

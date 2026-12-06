@@ -31,6 +31,17 @@ pub fn cmd_search(ctx: &Ctx, a: &SearchArgs) -> Result<i32> {
         crate::resolver::fill_installed(&mut cands, &installed);
         crate::resolver::matching::rank(&a.query, cands, dist as usize)
     };
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({
+            "query": a.query,
+            "count": ranked.len(),
+            "results": ranked.iter().take(a.limit).map(|r| {
+                let c = &r.candidate;
+                serde_json::json!({"package": c.atom(), "version": c.best_version().map(|v| v.id.clone()), "status": c.status(), "installed": c.installed, "description": c.description})
+            }).collect::<Vec<_>>(),
+        }));
+        return Ok(if ranked.is_empty() { 1 } else { 0 });
+    }
     if ranked.is_empty() {
         println!("No packages match '{}'.", a.query);
         return Ok(1);
@@ -169,6 +180,22 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
 }
 
 pub fn cmd_history(ctx: &Ctx, a: &HistoryArgs) -> Result<i32> {
+    if crate::jsonout::on() {
+        // always native: emlop's text is not structured
+        let text = std::fs::read_to_string(&ctx.cfg.paths.emerge_log).map_err(|e| PortError::Precondition(format!("cannot read {}: {e}", ctx.cfg.paths.emerge_log.display())))?;
+        let all = history::parse(&text);
+        let state = ctx.cfg.paths.state_dir_or_default();
+        let acts = workflow::actions::load(&workflow::actions::path_in(&state));
+        crate::jsonout::emit(&serde_json::json!({
+            "merges": all[all.len().saturating_sub(a.limit)..].iter().map(|e| serde_json::json!({
+                "started": e.started, "package": e.package, "duration_secs": e.duration, "status": format!("{:?}", e.status).to_lowercase(),
+            })).collect::<Vec<_>>(),
+            "actions": acts[acts.len().saturating_sub(a.limit)..].iter().map(|x| serde_json::json!({
+                "ts": x.ts, "command": x.command, "detail": x.detail, "exit": x.exit, "dry_run": x.dry_run,
+            })).collect::<Vec<_>>(),
+        }));
+        return Ok(0);
+    }
     if !a.native && ctx.exec.which("emlop").is_some() {
         let r = ctx.exec.capture("emlop", &["log".into()])?;
         if r.outcome.success() {
@@ -436,6 +463,15 @@ pub fn cmd_why(ctx: &Ctx, atom: &str) -> Result<i32> {
         .into_iter()
         .filter(|w| !w.starts_with('@') && rebuild::parse_query(w).cat_pn == q.cat_pn)
         .collect();
+    if crate::jsonout::on() {
+        let deps = vdb::reverse_deps(&ctx.cfg.paths.vdb, &q.cat_pn);
+        crate::jsonout::emit(&serde_json::json!({
+            "package": q.cat_pn,
+            "in_world": in_world,
+            "required_by": deps.iter().map(|(cpv, via)| serde_json::json!({"package": cpv, "via": via})).collect::<Vec<_>>(),
+        }));
+        return Ok(0);
+    }
     if !in_world.is_empty() {
         println!("{} is in @world (explicitly installed): {}", q.cat_pn, in_world.join(", "));
     } else {
@@ -471,6 +507,170 @@ pub fn parse_unread_news(out: &str) -> Vec<(String, String)> {
 }
 
 /// Read-only: unread news; reading happens in the user's pager via eselect, not inside port.
+/// An installed package with a newer installable version, as eix sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    pub package: String,
+    pub installed: Vec<String>,
+    pub available: String,
+}
+
+/// From `eix -u` candidates (installed versions filled in): the newest installable version that is
+/// not installed, per package. Packages where that cannot be named are left out.
+pub fn updates_from(cands: &[crate::backend::eix::Candidate]) -> Vec<Update> {
+    use crate::backend::eix::Visibility;
+    cands
+        .iter()
+        .filter_map(|c| {
+            let v = c.versions.iter().rev().find(|v| v.visibility() == Visibility::Visible && !c.installed.contains(&v.id))?;
+            Some(Update { package: c.atom(), installed: c.installed.clone(), available: v.id.clone() })
+        })
+        .collect()
+}
+
+/// `port updates`: one `eix -u` (about 50 ms) instead of a full `emerge --pretend`. Approximate:
+/// versions only, no USE changes or rebuilds; says so.
+pub fn cmd_updates(ctx: &Ctx) -> Result<i32> {
+    eix_ready(ctx)?;
+    stale_warning(ctx);
+    let vdb_path = ctx.cfg.paths.vdb.clone();
+    let scan = std::thread::spawn(move || vdb::scan_names(&vdb_path));
+    let r = ctx.exec.capture("eix", &["--xml".into(), "-u".into()]).map_err(|e| PortError::Eix(e.to_string()))?;
+    let mut cands = if r.stdout.contains("<category") { crate::backend::eix::parse_xml(&r.stdout) } else { Vec::new() };
+    if cands.is_empty() && r.outcome.code() > 1 {
+        return Err(PortError::Eix(format!("eix -u failed (exit {}): {}", r.outcome.code(), r.stderr.trim())).into());
+    }
+    crate::resolver::fill_installed(&mut cands, &scan.join().unwrap_or_default());
+    let list = updates_from(&cands);
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({
+            "count": list.len(),
+            "approximate": true,
+            "updates": list.iter().map(|u| serde_json::json!({"package": u.package, "installed": u.installed, "available": u.available})).collect::<Vec<_>>(),
+        }));
+        return Ok(0);
+    }
+    if list.is_empty() {
+        println!("No updates found (eix compares versions only; `port update --pretend` gives the exact plan).");
+        return Ok(0);
+    }
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    writeln!(out, "{} package(s) can be updated:\n", list.len())?;
+    let w = list.iter().map(|u| u.package.len()).max().unwrap_or(0);
+    for u in &list {
+        writeln!(out, "  {:<w$}  {} -> {}", u.package, u.installed.join(", "), u.available)?;
+    }
+    writeln!(out, "\nApproximate: versions only (no USE changes or rebuilds). Exact plan: port update --pretend. Update: sudo port update")?;
+    Ok(0)
+}
+
+/// `port orphans`: what `emerge --depclean` would likely remove, with why, from the vdb and the
+/// profile (no subprocess). Read-only; conservative (every `||` alternative counts as needed).
+pub fn cmd_orphans(ctx: &Ctx) -> Result<i32> {
+    use crate::backend::{profile, repos};
+    use std::collections::BTreeSet;
+    let portage = ctx.cfg.paths.etc_dir.join("portage");
+    let repo_list = repos::load(std::path::Path::new(repos::DEFAULTS), &portage);
+    let system = profile::system_set(&portage, &repo_list)
+        .ok_or_else(|| PortError::Precondition(format!("cannot read the profile ({}), so @system is unknown; nothing is listed", portage.join("make.profile").display())))?;
+    let cp_of = |a: &str| crate::workflow::autounmask::parse_atom(a).map(|x| x.cp);
+    let world = read_world(ctx)?;
+    let mut keep: BTreeSet<String> = world.iter().filter_map(|w| cp_of(w)).collect();
+    keep.extend(system);
+    let sets: Vec<String> = std::fs::read_to_string(ctx.cfg.paths.world_file.with_file_name("world_sets"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('@') && !matches!(*l, "@system" | "@world" | "@selected" | "@profile"))
+        .map(String::from)
+        .collect();
+    let installed: Vec<(String, String, BTreeSet<String>)> = vdb::instances(&ctx.cfg.paths.vdb)
+        .into_iter()
+        .filter_map(|(cpv, dir)| {
+            let (cat, pf) = cpv.split_once('/')?;
+            let cp = format!("{cat}/{}", vdb::split_pf(pf)?.0);
+            let deps = vdb::DEP_VARS.iter().filter_map(|v| vdb::read_var(&dir, v)).flat_map(|t| vdb::dep_atoms(&t)).filter_map(|a| cp_of(&a)).collect();
+            Some((cpv, cp, deps))
+        })
+        .collect();
+    let list = crate::workflow::orphans::find(&installed, &keep);
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({
+            "count": list.len(),
+            "unexpanded_sets": sets,
+            "orphans": list.iter().map(|o| serde_json::json!({"package": o.cpv, "only_needed_by": o.only_needed_by})).collect::<Vec<_>>(),
+        }));
+        return Ok(0);
+    }
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    if list.is_empty() {
+        writeln!(out, "No orphans: every installed package is in @world or @system, or something installed needs it.")?;
+    } else {
+        writeln!(out, "{} installed package(s) nothing needs (not in @world or @system, no installed package depends on them):\n", list.len())?;
+        for o in &list {
+            match &o.only_needed_by {
+                None => writeln!(out, "  {}", o.cpv)?,
+                Some(by) => writeln!(out, "  {}  (only needed by {})", o.cpv, by.join(", "))?,
+            }
+        }
+        writeln!(out, "\nA preview: `sudo port clean` runs emerge --depclean, which decides and asks first. Keep one: sudo emerge --noreplace <package>")?;
+    }
+    if !sets.is_empty() {
+        writeln!(out, "note: the sets {} in world_sets are not expanded here; their members may be listed above.", sets.join(", "))?;
+    }
+    Ok(0)
+}
+
+/// `port size`: installed size per package (vdb `SIZE`, recorded at merge time) and per repository.
+pub fn cmd_size(ctx: &Ctx, top: usize) -> Result<i32> {
+    use crate::workflow::clean_report::human;
+    let mut pkgs: Vec<(u64, String, String)> = vdb::instances(&ctx.cfg.paths.vdb)
+        .into_iter()
+        .map(|(cpv, dir)| {
+            let size = vdb::read_var(&dir, "SIZE").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let repo = vdb::read_var(&dir, "repository").filter(|r| !r.is_empty()).unwrap_or_else(|| "(unknown)".into());
+            (size, cpv, repo)
+        })
+        .collect();
+    pkgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut per_repo: std::collections::BTreeMap<&str, (u64, usize)> = std::collections::BTreeMap::new();
+    for (s, _, r) in &pkgs {
+        let e = per_repo.entry(r.as_str()).or_default();
+        e.0 += s;
+        e.1 += 1;
+    }
+    let total: u64 = pkgs.iter().map(|p| p.0).sum();
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({
+            "total_bytes": total,
+            "packages": pkgs.len(),
+            "top": pkgs.iter().take(top).map(|(s, c, r)| serde_json::json!({"package": c, "bytes": s, "repository": r})).collect::<Vec<_>>(),
+            "repositories": per_repo.iter().map(|(r, (s, n))| serde_json::json!({"repository": r, "bytes": s, "packages": n})).collect::<Vec<_>>(),
+        }));
+        return Ok(0);
+    }
+    if pkgs.is_empty() {
+        println!("No installed packages found in {}.", ctx.cfg.paths.vdb.display());
+        return Ok(0);
+    }
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    writeln!(out, "{} installed package(s), {} in total. Biggest {}:\n", pkgs.len(), human(total), top.min(pkgs.len()))?;
+    for (s, c, r) in pkgs.iter().take(top) {
+        writeln!(out, "  {:>9}  {c}  ({r})", human(*s))?;
+    }
+    let mut repos: Vec<_> = per_repo.into_iter().collect();
+    repos.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
+    writeln!(out, "\nPer repository:")?;
+    for (r, (s, n)) in repos {
+        writeln!(out, "  {:>9}  {r} ({n} package(s))", human(s))?;
+    }
+    writeln!(out, "\nSizes are what Portage recorded when each package was merged (files installed, not build space).")?;
+    Ok(0)
+}
+
 pub fn cmd_news(ctx: &Ctx) -> Result<i32> {
     require_tool(&ctx.exec, "eselect", "It is needed to list news items.")?;
     // `count new` is what preflight uses and is reliable; `list` can exit non-zero when there is nothing to list.
@@ -501,7 +701,45 @@ pub fn cmd_news(ctx: &Ctx) -> Result<i32> {
     for (d, t) in unread {
         println!("  {d}  {t}");
     }
-    println!("\nRead them with:  eselect news read");
+    println!("\nRead them with:  sudo port news read");
+    Ok(0)
+}
+
+/// `port news read`: `eselect news read new` (prints the unread items and marks them read), shown
+/// in `less` on a terminal. less runs with LESSSECURE=1, so it cannot start a shell or editor.
+pub fn cmd_news_read(ctx: &Ctx) -> Result<i32> {
+    require_tool(&ctx.exec, "eselect", "It is needed to read news items.")?;
+    if dry_run() {
+        println!("Dry run: would run eselect news read new");
+        return Ok(0);
+    }
+    let r = ctx.exec.capture("eselect", &["news".into(), "read".into(), "new".into()]).map_err(|e| PortError::Precondition(e.to_string()))?;
+    if !r.outcome.success() {
+        let why = format!("{}{}", r.stderr, r.stdout).trim().to_string();
+        let hint = if ctx.euid != 0 { " (marking news read needs root: sudo port news read)" } else { "" };
+        return Err(PortError::Precondition(format!("eselect news read failed (exit {}){hint}: {why}", r.outcome.code())).into());
+    }
+    if r.stdout.trim().is_empty() {
+        println!("No unread news.");
+        return Ok(0);
+    }
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() && ctx.exec.which("less").is_some() {
+        use std::io::Write;
+        if let Ok(mut cmd) = ctx.exec.command_for("less", &["-R".into(), "-F".into(), "-X".into()]) {
+            cmd.env("LESSSECURE", "1").stdin(std::process::Stdio::piped());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut i) = child.stdin.take() {
+                    let _ = i.write_all(r.stdout.as_bytes());
+                }
+                let _ = child.wait();
+                println!("News marked as read.");
+                return Ok(0);
+            }
+        }
+    }
+    print!("{}", r.stdout);
+    println!("\nNews marked as read.");
     Ok(0)
 }
 

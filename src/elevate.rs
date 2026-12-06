@@ -33,6 +33,7 @@ impl MenuItem {
             MenuItem::UseFlags => "use",
             MenuItem::Variants => "variant",
             MenuItem::Overlays => "overlay",
+            MenuItem::Updates => "updates",
             MenuItem::Exit => "exit",
         }
     }

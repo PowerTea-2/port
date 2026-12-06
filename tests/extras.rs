@@ -193,3 +193,27 @@ fn post_update_checklist_lists_only_checked_facts() {
     write_script(&d.path().join("bin"), "eselect", "echo 0");
     assert!(post_update_checklist(&ctx).join("\n").contains("nothing needs attention"));
 }
+
+#[test]
+fn etc_shows_pending_updates_and_runs_dispatch_conf_only_after_yes() {
+    use port_cli::extras::{cfg_original, cmd_etc};
+    let (d, mut ctx) = env();
+    let bin = d.path().join("bin");
+    write_script(&bin, "diff", "exec /usr/bin/diff \"$@\"");
+    write_script(&bin, "dispatch-conf", &format!("echo ran > '{}/dispatched'", d.path().display()));
+    let etc = ctx.cfg.paths.etc_dir.clone();
+    assert_eq!(cfg_original(&etc.join("portage/._cfg0001_make.conf")), Some(etc.join("portage/make.conf")));
+    assert_eq!(cfg_original(&etc.join("portage/._cfgxx_make.conf")), None);
+    assert_eq!(cmd_etc(&ctx, &mut answers(&[])).unwrap(), 0, "nothing pending");
+    std::fs::write(etc.join("portage/._cfg0000_make.conf"), "CFLAGS=\"-O2 -pipe\"\n").unwrap();
+    std::fs::write(etc.join("._cfg0000_fstab"), "new\n").unwrap();
+    ctx.euid = 1000;
+    let mut p = answers(&["y"]);
+    assert_eq!(cmd_etc(&ctx, &mut p).unwrap(), 0);
+    assert!(p.1.is_empty() && !d.path().join("dispatched").exists(), "not root: list only");
+    ctx.euid = 0;
+    assert_eq!(cmd_etc(&ctx, &mut answers(&["n"])).unwrap(), 4);
+    assert!(!d.path().join("dispatched").exists());
+    assert_eq!(cmd_etc(&ctx, &mut answers(&["y"])).unwrap(), 0);
+    assert!(d.path().join("dispatched").exists());
+}

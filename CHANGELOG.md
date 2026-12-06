@@ -19,6 +19,15 @@
 - The deprecated `ptui` alias is removed (`install.sh` removes an old symlink).
 
 ### Added
+- `port updates`: installed packages with a newer version from one `eix -u` (~50 ms; approximate); the
+  dashboard shows the count. Menu: "Available updates".
+- `port etc`: pending `._cfg*` updates with a diff each; as root then dispatch-conf after a yes.
+- `port size [--top N]`: biggest installed packages and the total per repository (vdb only).
+- `port news read`: unread news in `less` (no shell escapes), marked read; the menu offers it.
+- `--json` for `search`, `why`, `history`, `updates`, `orphans`, `size`, `etc`.
+- `contrib/measure-search.sh`: read-only timing of one vs two eix processes for search, on your machine.
+- `port orphans`: packages nothing needs (not in @world/@system, no dependent), with why; a read-only
+  preview of depclean. Menu: System maintenance.
 - Sync throttle: `port update` skips a sync younger than `[update] min_sync_hours` (12); `--sync` forces it.
   The menus and `port check` show how long ago the repositories synced.
 - `port install --binpkg` and the menu's Install/Update ask for the binary package policy.

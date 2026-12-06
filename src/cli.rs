@@ -99,8 +99,23 @@ pub enum Command {
     World,
     /// Say whether a package is in @world or only pulled in as a dependency (read-only)
     Why { atom: String },
-    /// List unread Gentoo news items (read-only; read them with `eselect news read`)
-    News,
+    /// List unread Gentoo news items; `port news read` shows them in a pager and marks them read
+    News {
+        #[command(subcommand)]
+        action: Option<NewsAction>,
+    },
+    /// Installed packages with a newer version, in a moment (eix; approximate: `update --pretend` is exact)
+    Updates,
+    /// Installed packages nothing needs (not in @world/@system, no dependent): a preview of depclean
+    Orphans,
+    /// Pending config updates (._cfg*) with a diff each; as root then runs dispatch-conf
+    Etc,
+    /// Biggest installed packages and the total per repository (from the vdb; read-only)
+    Size {
+        /// How many packages to list
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
     /// Continue an interrupted emerge (emerge --resume), or skip the package it stopped at (--skipfirst)
     Resume {
         /// Skip the package the last run stopped at
@@ -440,6 +455,12 @@ pub enum OverlayAction {
         #[arg(long)]
         remove: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewsAction {
+    /// Show the unread items (eselect news read new) in a pager; they are marked read
+    Read,
 }
 
 #[derive(Args, Debug, Default)]

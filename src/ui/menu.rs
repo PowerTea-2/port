@@ -14,10 +14,11 @@ pub enum MenuItem {
     UseFlags,
     Variants,
     Overlays,
+    Updates,
     Exit,
 }
 
-pub const ITEMS: [(MenuItem, &str); 12] = [
+pub const ITEMS: [(MenuItem, &str); 13] = [
     (MenuItem::Update, "Update system"),
     (MenuItem::Install, "Install packages"),
     (MenuItem::Remove, "Remove packages"),
@@ -29,6 +30,7 @@ pub const ITEMS: [(MenuItem, &str); 12] = [
     (MenuItem::UseFlags, "USE flags of a package"),
     (MenuItem::Variants, "Variant builds (compare two flag sets)"),
     (MenuItem::Overlays, "Overlays (list, enable, disable)"),
+    (MenuItem::Updates, "Available updates (quick list)"),
     (MenuItem::Exit, "Exit"),
 ];
 
@@ -52,7 +54,7 @@ impl MenuItem {
     pub fn kind(self) -> crate::workflow::group::Kind {
         use crate::workflow::group::Kind;
         match self {
-            MenuItem::Search | MenuItem::Inspect | MenuItem::History | MenuItem::Exit => Kind::ReadOnly,
+            MenuItem::Search | MenuItem::Inspect | MenuItem::History | MenuItem::Updates | MenuItem::Exit => Kind::ReadOnly,
             _ => Kind::SystemChanging,
         }
     }
@@ -109,15 +111,15 @@ mod tests {
         let e = parse_queue_groups("1+3").unwrap_err().to_string();
         assert!(e.contains("rejected") && e.contains("one after another"), "{e}");
         assert_eq!(parse_queue_groups("1,2,3").unwrap(), parse_queue("1,2,3").unwrap());
-        assert!(parse_queue_groups("4+12").is_err());
+        assert!(parse_queue_groups(&format!("4+{}", ITEMS.len())).is_err(), "Exit in a group");
     }
 
     #[test]
     fn invalid() {
-        assert!(parse_queue("13").is_err());
+        assert!(parse_queue(&(ITEMS.len() + 1).to_string()).is_err());
         assert!(parse_queue("x").is_err());
-        assert!(parse_queue("1,12").is_err());
-        assert_eq!(parse_queue("12").unwrap(), vec![MenuItem::Exit]);
+        assert!(parse_queue(&format!("1,{}", ITEMS.len())).is_err(), "Exit mixed");
+        assert_eq!(parse_queue(&ITEMS.len().to_string()).unwrap(), vec![MenuItem::Exit]);
         assert_eq!(parse_queue("9,10,11").unwrap(), vec![MenuItem::UseFlags, MenuItem::Variants, MenuItem::Overlays]);
     }
 }

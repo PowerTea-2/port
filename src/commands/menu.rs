@@ -62,7 +62,7 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
         }
         MenuItem::History => cmd_history(ctx, &HistoryArgs { limit: 20, native: false }),
         MenuItem::Maintenance => {
-            const TOOLS: [&str; 16] = [
+            const TOOLS: [&str; 19] = [
                 "Dependency cleanup",
                 "Preserved library rebuild",
                 "Clean distfiles",
@@ -79,6 +79,9 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
                 "Unread news",
                 "Bug report (paste-ready)",
                 "Doctor (environment check)",
+                "Orphaned packages (what dependency cleanup would remove)",
+                "Pending config updates (diffs, then dispatch-conf)",
+                "Biggest installed packages",
             ];
             p.say("System maintenance:");
             for (i, t) in TOOLS.iter().enumerate() {
@@ -143,9 +146,16 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
                             None => 0,
                         }
                     }
-                    14 => cmd_news(ctx)?,
+                    14 => {
+                        let c = cmd_news(ctx)?;
+                        let unread = ctx.exec.capture("eselect", &["news".into(), "count".into(), "new".into()]).is_ok_and(|r| r.stdout.trim() != "0");
+                        if unread && yes(p, "Read them now (they are marked read)? [y/N] ")? { cmd_news_read(ctx)? } else { c }
+                    }
                     15 => crate::extras::cmd_doctor_report(ctx, None)?,
-                    _ => crate::extras::cmd_doctor(ctx)?,
+                    16 => crate::extras::cmd_doctor(ctx)?,
+                    17 => cmd_orphans(ctx)?,
+                    18 => crate::extras::cmd_etc(ctx, p)?,
+                    _ => cmd_size(ctx, 20)?,
                 };
                 if last != 0 && ctx.cfg.behavior.stop_on_failure { break; }
             }
@@ -191,6 +201,7 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
             let w = words(p, "emerge arguments: ");
             cmd_raw_emerge(ctx, &w)
         }
+        MenuItem::Updates => cmd_updates(ctx),
         MenuItem::Exit => Ok(0),
     }
 }

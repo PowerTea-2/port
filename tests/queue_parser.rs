@@ -1,4 +1,4 @@
-use port_cli::ui::menu::{parse_queue, MenuItem};
+use port_cli::ui::menu::{parse_queue, MenuItem, ITEMS};
 
 #[test]
 fn comma_queue_in_order() {
@@ -8,7 +8,8 @@ fn comma_queue_in_order() {
 
 #[test]
 fn rejects_garbage_and_mixed_exit() {
-    for bad in ["", "0", "13", "a,b", "1,,x", "1,12"] {
+    let (past_end, with_exit) = ((ITEMS.len() + 1).to_string(), format!("1,{}", ITEMS.len()));
+    for bad in ["", "0", past_end.as_str(), "a,b", "1,,x", with_exit.as_str()] {
         assert!(parse_queue(bad).is_err(), "{bad}");
     }
 }

@@ -62,6 +62,11 @@ sudo port emerge nvim         # eix-resolved; ambiguity -> numbered selection
 sudo port install firefox mpv # one transaction
 sudo port remove firefox      # --deselect, then depclean of exactly that atom (--deselect-only)
 port search llvm
+port updates                  # installed packages with a newer version (eix, ~50 ms; approximate)
+port orphans                  # packages nothing needs: a preview of depclean, with why
+port size [--top N]           # biggest installed packages, total per repository
+port etc                      # pending ._cfg* config updates with a diff each (sudo: then dispatch-conf)
+sudo port news read           # unread Gentoo news in a pager, marked read
 port info media-libs/mesa [--deps --rdeps --uses --files]
 port history [--limit N] [--native]
 port check
@@ -215,6 +220,17 @@ Other recognised cases: package not found (search, sync, overlay hint), binary-o
 binary, every version masked (EAPI too new → update Portage first; profile masks), REQUIRED_USE (with a
 ready `package.use` line), circular dependencies, fetch failures and fetch restriction, checksum mismatches.
 
+### Quick answers: updates and orphans
+
+`port updates` lists installed packages with a newer installable version from one `eix -u` (about 50 ms
+instead of a full `emerge --pretend`). It compares versions only, so USE changes and rebuilds are not in it;
+`port update --pretend` stays the exact plan. The dashboard shows the count ("Updates: 5 available").
+
+`port orphans` lists installed packages that are not in @world or @system (read from the profile) and that
+no installed package depends on, plus packages only those need. It reads the vdb directly and errs on the
+side of keeping (every `||` alternative counts as needed). It is a preview: `sudo port clean` runs
+`emerge --depclean`, which decides and asks first. Both take `--json`.
+
 ### Quiet sync and eix refresh
 
 `port update` skips the sync (and the eix refresh) when every repository that syncs was synced less than
@@ -296,7 +312,9 @@ check the text before posting it. Read-only; `--json` wraps the text.
 
 ### Machine-readable output and schema
 
-`--json` works for `check`, `doctor` (and `doctor --report`), `world`, `stats`, `news`, `clean --report` and `autounmask list`. `port config schema`
+`--json` works for `check`, `doctor` (and `doctor --report`), `world`, `stats`, `news`, `clean --report`,
+`autounmask list`, `search`, `why`, `history` (always from emerge.log), `updates`, `orphans`, `size`, `etc`
+and `belongs`. For a status bar: `port --json updates | jq .count`. `port config schema`
 prints a JSON Schema generated from `contrib/config.example.toml` (a copy is in `contrib/config.schema.json`).
 
 ### Notifications and milestones
@@ -517,8 +535,8 @@ Read-only actions (search, inspect, history) never ask. Not covered by automated
 
 | Command | Needs root |
 | :--- | :--- |
-| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes, `patch add/remove`, `variant` (build/pick/drop) | yes: `sudo port rebuild nvim` |
-| `search`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags`, `patch list`, `variant list` | no |
+| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes, `patch add/remove`, `variant` (build/pick/drop), `edit`, `etc` (merging), `news read` | yes: `sudo port rebuild nvim` |
+| `search`, `updates`, `orphans`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags`, `patch list`, `variant list` | no |
 
 Commands that need root fail before spawning `emerge`, with the exact `sudo port ...` line to run.
 

@@ -130,3 +130,17 @@ fn check_reads_portage_natively_and_reuses_cached_slow_checks() {
     assert!(!calls.exists(), "unchanged inputs: nothing re-run");
     assert!(f2.iter().any(|x| x.name == "Security advisories" && x.detail.contains("as of")), "{f2:?}");
 }
+
+#[test]
+fn news_read_runs_eselect_read_new_and_explains_a_failure() {
+    use port_cli::commands::cmd_news_read;
+    let (d, mut ctx) = env();
+    let args = d.path().join("eselect.args");
+    write_script(&d.path().join("bin"), "eselect", &format!("echo \"$@\" > '{}'\necho 'Title: Python 3.13 default'", args.display()));
+    assert_eq!(cmd_news_read(&ctx).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), "news read new");
+    write_script(&d.path().join("bin"), "eselect", "echo 'permission denied' >&2; exit 1");
+    ctx.euid = 1000;
+    let e = cmd_news_read(&ctx).unwrap_err().to_string();
+    assert!(e.contains("sudo port news read") && e.contains("permission denied"), "{e}");
+}

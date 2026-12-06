@@ -516,7 +516,7 @@ impl Config {
                     // only the root-owned system config may set them.
                     for section in ["paths", "security"] {
                         if user_table.remove(section).is_some() {
-                            eprintln!("note: [{section}] in {} is ignored under sudo; set it in {SYSTEM_CONFIG}", up.display());
+                            eprintln!("note: [{section}] in {} is ignored when port runs as root; set it in {SYSTEM_CONFIG}", up.display());
                         }
                     }
                     let text = toml::to_string(&user_table).map_err(|e| PortError::Config(e.to_string()))?;

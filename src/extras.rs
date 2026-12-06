@@ -471,6 +471,74 @@ fn write_back(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, target)
 }
 
+/* ---------------- pending config updates ---------------- */
+
+/// The file a `._cfgNNNN_name` update would replace: `name` in the same directory.
+pub fn cfg_original(update: &Path) -> Option<PathBuf> {
+    let name = update.file_name()?.to_string_lossy().into_owned();
+    let rest = name.strip_prefix("._cfg")?;
+    let (num, orig) = rest.split_once('_')?;
+    (num.len() == 4 && num.bytes().all(|b| b.is_ascii_digit()) && !orig.is_empty()).then(|| update.with_file_name(orig))
+}
+
+/// `port etc`: every pending `._cfg*` update with a short diff, then (as root, after a yes)
+/// dispatch-conf, which does the merging. port itself never merges or deletes them.
+pub fn cmd_etc(ctx: &Ctx, p: &mut dyn crate::resolver::selection::Prompter) -> Result<i32> {
+    const SHOW: usize = 40;
+    let files = crate::workflow::check::pending_config_updates(&ctx.cfg.paths.etc_dir, 6);
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({"pending": files.iter().map(|f| {
+            let orig = cfg_original(f);
+            serde_json::json!({"update": f, "replaces": orig, "new_file": orig.as_ref().is_some_and(|o| !o.exists())})
+        }).collect::<Vec<_>>()}));
+        return Ok(0);
+    }
+    if files.is_empty() {
+        println!("No pending config updates.");
+        return Ok(0);
+    }
+    println!("{} pending config update(s):", files.len());
+    for f in &files {
+        let Some(orig) = cfg_original(f) else { continue };
+        println!("\n== {}", orig.display());
+        if !orig.exists() {
+            println!("   (a new file: {})", f.display());
+            continue;
+        }
+        let args: Vec<String> = vec!["-u".into(), orig.display().to_string(), f.display().to_string()];
+        match ctx.exec.capture("diff", &args) {
+            Ok(r) if r.outcome.code() <= 1 => {
+                let lines: Vec<&str> = r.stdout.lines().collect();
+                for l in lines.iter().take(SHOW) {
+                    println!("   {l}");
+                }
+                if lines.len() > SHOW {
+                    println!("   ... {} more line(s); dispatch-conf shows all", lines.len() - SHOW);
+                }
+                if lines.is_empty() {
+                    println!("   (identical content)");
+                }
+            }
+            Ok(r) => println!("   (cannot compare: {})", r.stderr.trim()),
+            Err(_) => println!("   (diff is not installed)"),
+        }
+    }
+    if ctx.euid != 0 {
+        println!("\nMerge them with: sudo port etc   (runs dispatch-conf, which asks per file)");
+        return Ok(0);
+    }
+    if crate::commands::dry_run() {
+        println!("\nDry run: would run dispatch-conf");
+        return Ok(0);
+    }
+    crate::backend::optional::require_tool(&ctx.exec, "dispatch-conf", "It comes with sys-apps/portage.")?;
+    if !crate::resolver::selection::confirm(p, "\nRun dispatch-conf now to merge them (it asks per file)? [y/N] ")? {
+        println!("Nothing merged.");
+        return Ok(crate::exitcode::CANCELLED);
+    }
+    Ok(ctx.exec.run_inherit("dispatch-conf", &[])?.code())
+}
+
 /* ---------------- security ---------------- */
 
 pub fn cmd_security(ctx: &Ctx) -> Result<i32> {

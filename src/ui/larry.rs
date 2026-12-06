@@ -92,10 +92,11 @@ pub fn fact_lines(facts: &[Fact]) -> Vec<String> {
         .filter_map(|f| {
             let n = f.count.unwrap_or(0);
             sanitize(&match f.task {
-                Task::News => format!("{n} unread news item(s): run `eselect news read`."),
+                Task::News => format!("{n} unread news item(s): sudo port news read."),
                 Task::PendingConfig => format!("{n} config update(s) are waiting: dispatch-conf."),
                 Task::PreservedLibs => "Preserved libraries are waiting for a rebuild.".to_string(),
                 Task::Glsa => format!("{n} security advisory(ies) affect this system."),
+                Task::Updates => format!("{n} package update(s) are available: port updates."),
                 Task::DiskSpace => format!("Disk space is low: {}.", f.detail),
                 Task::EixIndex => format!("The eix index needs a refresh: {}.", f.detail),
             })

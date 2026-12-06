@@ -42,9 +42,11 @@ pub enum Task {
     DiskSpace,
     PreservedLibs,
     Glsa,
+    /// Installed packages with a newer version (eix -u): a count for the dashboard.
+    Updates,
 }
 
-pub const WHITELIST: [Task; 6] = [Task::EixIndex, Task::News, Task::PendingConfig, Task::DiskSpace, Task::PreservedLibs, Task::Glsa];
+pub const WHITELIST: [Task; 7] = [Task::EixIndex, Task::News, Task::PendingConfig, Task::DiskSpace, Task::PreservedLibs, Task::Glsa, Task::Updates];
 
 /// Free space below which `DiskSpace` asks for attention.
 pub const LOW_DISK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -58,6 +60,7 @@ impl Task {
             Task::DiskSpace => "Disk space",
             Task::PreservedLibs => "Preserved libraries",
             Task::Glsa => "Security advisories",
+            Task::Updates => "Updates",
         }
     }
     /// The subprocess this task runs, if any (filesystem-only tasks return None).
@@ -66,6 +69,7 @@ impl Task {
         match self {
             Task::News => v(&["eselect", "news", "count", "new"]),
             Task::Glsa => v(&["glsa-check", "--list", "affected"]),
+            Task::Updates => v(&["eix", "-u", "--only-names"]),
             _ => None,
         }
     }
@@ -78,6 +82,7 @@ pub fn is_read_only(argv: &[String]) -> bool {
         ["eselect", "news", "count" | "list", ..] => true,
         ["glsa-check", rest @ ..] => !rest.is_empty() && rest.iter().all(|x| matches!(*x, "--list" | "-l" | "affected" | "new" | "all")),
         ["portageq", "envvar", ..] => true,
+        ["eix", rest @ ..] => rest.iter().all(|x| matches!(*x, "-u" | "--only-names" | "--xml")),
         ["emlop", ..] => !a.iter().any(|x| matches!(*x, "--sync" | "--unmerge")),
         ["emerge", rest @ ..] => rest.iter().any(|x| matches!(*x, "--pretend" | "-p" | "--info" | "--version")) && !rest.iter().any(|x| matches!(*x, "--sync" | "--unmerge" | "-C" | "--depclean" | "-c" | "--update" | "-u" | "--ask" | "-a")),
         _ => false,
@@ -113,7 +118,7 @@ fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fac
             match exec.capture_timeout(&argv[0], &argv[1..], timeout) {
                 Ok(r) if r.outcome.success() => match r.stdout.trim().parse::<u64>() {
                     Ok(0) => fact(State::Clean, "no unread items".into(), Some(0)),
-                    Ok(n) => fact(State::Attention, format!("{n} unread: run `eselect news read`"), Some(n)),
+                    Ok(n) => fact(State::Attention, format!("{n} unread: `sudo port news read`"), Some(n)),
                     Err(_) => unavailable("unreadable eselect output".into()),
                 },
                 Ok(r) => unavailable(format!("eselect failed (exit {})", r.outcome.code())),
@@ -122,7 +127,7 @@ fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fac
         }
         Task::PendingConfig => {
             let n = crate::workflow::clean_report::pending_cfg_files(&cfg.paths.etc_dir, 6).len() as u64;
-            if n == 0 { fact(State::Clean, "none pending".into(), Some(0)) } else { fact(State::Attention, format!("{n} pending: run dispatch-conf"), Some(n)) }
+            if n == 0 { fact(State::Clean, "none pending".into(), Some(0)) } else { fact(State::Attention, format!("{n} pending: `sudo port etc`"), Some(n)) }
         }
         Task::DiskSpace => {
             let mut low = Vec::new();
@@ -143,6 +148,21 @@ fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fac
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => fact(State::Clean, "none recorded".into(), Some(0)),
             Err(e) => unavailable(e.to_string()),
         },
+        Task::Updates => {
+            let Some(argv) = task.argv() else { return unavailable("no command".into()) };
+            if exec.which(&argv[0]).is_none() {
+                return unavailable("eix not installed".into());
+            }
+            match exec.capture_timeout(&argv[0], &argv[1..], timeout) {
+                // eix exits 1 when nothing matches
+                Ok(r) if r.outcome.code() <= 1 => match r.stdout.lines().filter(|l| l.contains('/')).count() as u64 {
+                    0 => fact(State::Clean, "none found".into(), Some(0)),
+                    n => fact(State::Attention, format!("{n} available: `port updates`"), Some(n)),
+                },
+                Ok(r) => unavailable(format!("eix failed (exit {})", r.outcome.code())),
+                Err(e) => unavailable(e.to_string()),
+            }
+        }
         Task::Glsa => {
             let Some(argv) = task.argv() else { return unavailable("no command".into()) };
             if exec.which(&argv[0]).is_none() {

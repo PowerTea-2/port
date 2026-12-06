@@ -186,7 +186,7 @@ pub fn gather(cfg: &Config, emerge_running: bool, running_release: &str) -> Vec<
             note: None,
         },
         Category { tier: Tier::T2, name: "Unneeded dependencies", items: Vec::new(), action: "sudo port clean   (always previewed with --pretend first)".into(), note: Some("count shown by the preview, not by the report".into()) },
-        Category { tier: Tier::T3, name: "Pending config updates (._cfg*)", items: items_of(pending_cfg_files(&p.etc_dir, 4)), action: "run dispatch-conf (or etc-update) yourself".into(), note: None },
+        Category { tier: Tier::T3, name: "Pending config updates (._cfg*)", items: items_of(pending_cfg_files(&p.etc_dir, 4)), action: "review with `port etc` (diffs), merge with `sudo port etc` (dispatch-conf)".into(), note: None },
         Category { tier: Tier::T3, name: "Old kernels", items: items_of(old_kernels(&p.boot_dir, &p.src_dir, running_release)), action: "use eclean-kernel yourself; the running kernel is never listed".into(), note: None },
         Category { tier: Tier::T3, name: "Obsolete package.* entries", items: Vec::new(), action: "run eix-test-obsolete".into(), note: Some("not scanned by port".into()) },
         Category { tier: Tier::T3, name: "Unowned files", items: Vec::new(), action: "use qfile/equery belongs yourself".into(), note: Some("not scanned by port".into()) },
