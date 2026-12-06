@@ -23,7 +23,7 @@ pub fn read_entry(dir: &Path) -> Entry {
     e
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Check {
     pub ok: bool,
     pub label: String,

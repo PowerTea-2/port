@@ -67,6 +67,9 @@ port orphans                  # packages nothing needs: a preview of depclean, w
 port size [--top N]           # biggest installed packages, total per repository
 port etc                      # pending ._cfg* config updates with a diff each (sudo: then dispatch-conf)
 sudo port news read           # unread Gentoo news in a pager, marked read
+sudo port rollback vim        # earlier version from a binary package in PKGDIR (no compiling)
+port security                 # GLSA advisories that affect this system (glsa-check, read-only)
+sudo port security --update   # then update just the affected packages (emerge --update --oneshot, asks)
 port info media-libs/mesa [--deps --rdeps --uses --files]
 port history [--limit N] [--native]
 port check
@@ -129,7 +132,7 @@ Every feature is a `port` subcommand and also reachable from the menus (bare `po
 | 9 | USE flags of a package | `port use`: show, then optional changes |
 | 10 | Variant builds | `port variant`: wizard, build, compare, keep; also pick/bench/drop |
 | 11 | Overlays | `port overlay`: list, enable, disable, list available |
-| 7 | Maintenance | depclean, preserved rebuild, distfiles (deep), checks, sync, rebuild with flags, resume, fetch first, binpkgs (deep), build logs, CPU flags, patches, autounmask entries, news, bug report, doctor |
+| 7 | Maintenance | depclean, preserved rebuild, distfiles (deep), checks, sync, rebuild with flags, resume, fetch first (or nightly), binpkgs (deep), build logs, CPU flags, patches, autounmask entries, news, bug report, doctor, orphans, pending config updates, biggest packages, security advisories, rollback |
 
 ### Already-installed packages
 
@@ -270,6 +273,7 @@ Every one of these previews with `--dry-run`, and records what it did in the act
 | :--- | :--- |
 | `port resume [--list] [--skipfirst]` | Shows what an interrupted emerge left (Portage's resume list in `mtimedb`) and the package it stopped at (from `emerge.log`), then offers, with the exact command: 1 try again (`emerge --resume`), 2 skip that package (`--resume --skipfirst`). `--list` needs no root; `--json` |
 | `port fetch <pkgs> \| --world [--build]` | Downloads everything first (`emerge --fetchonly`). With `--build` it then builds with downloads disabled (`FETCHCOMMAND=/bin/false`), so a long build never stalls on the network halfway |
+| `port fetch --schedule` | Prints a nightly systemd timer and a cron line: sync, then `fetch --world`. port writes nothing; you copy it. The morning `sudo port update` then skips the fresh sync and builds from downloaded sources |
 | `port overlay list [--available [word]]` | Configured repositories (read from repos.conf) with how many installed packages came from each; `--available` lists what `eselect repository` can enable. `--json` |
 | `port overlay enable <name>...` | `eselect repository enable`, then syncs just that repository (`emaint sync -r`) and refreshes eix, with the quiet summaries |
 | `port overlay disable [--remove] <name>...` | Lists installed packages from it and asks first; `--remove` also deletes its files |
@@ -297,8 +301,9 @@ rather than copying it. The older `rebuilds.toml` is still read, never written.
 `port stats` (totals from emerge.log), `port doctor` (environment check), `sudo port edit <file>` (edits
 `/etc/portage/*` like sudoedit: your editor as you, then a diff and a y/N before root writes it; one edit at
 a time via `/run/port/edit.lock`; `._cfg*` files are redirected to dispatch-conf),
-`port security` (GLSA list, read-only), `port config check [FILE]` (offline validation), `port tip`,
-`port moo`, `port completions <shell>`, `port man`, and global `--dry-run` (previews, changes nothing,
+`port config check [FILE]` (offline validation), `port tip`,
+`port moo`, `port completions <shell>` (subcommands, options and package names: `sudo port install fi<Tab>`
+reads the repositories, `remove`/`rebuild`/`why`/`rollback` only installed ones), `port man`, global `--json` (search, info, why, history, updates, orphans, size, etc, verify, tune, check, doctor, ...) and global `--dry-run` (previews, changes nothing,
 exit 0). In the dashboard `?` shows the keys; the mouse is optional (`[interface] mouse`), and Larry the
 Cow (`[interface] larry`) only states facts from checks that succeeded. The ebuild in
 `packaging/overlay/` is a template for a personal overlay or GURU (set `SRC_URI`).
@@ -535,7 +540,7 @@ Read-only actions (search, inspect, history) never ask. Not covered by automated
 
 | Command | Needs root |
 | :--- | :--- |
-| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `overlay enable/disable`, `use` with changes, `patch add/remove`, `variant` (build/pick/drop), `edit`, `etc` (merging), `news read` | yes: `sudo port rebuild nvim` |
+| `update` (without `--pretend`), `emerge`/`install`, `remove`, `clean`, `sync`, `autounmask`, `rebuild`, `resume`, `fetch`, `rollback`, `security --update`, `overlay enable/disable`, `use` with changes, `patch add/remove`, `variant` (build/pick/drop), `edit`, `etc` (merging), `news read` | yes: `sudo port rebuild nvim` |
 | `search`, `updates`, `orphans`, `info`, `history`, `check`, `verify`, `world`, `why`, `news`, `debug vdb`, `binpkg status`, `config`, `autounmask list`, `doctor --report`, `resume --list`, `overlay list`, `use <pkg>`, `cpuflags`, `patch list`, `variant list` | no |
 
 Commands that need root fail before spawning `emerge`, with the exact `sudo port ...` line to run.

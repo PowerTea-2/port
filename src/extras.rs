@@ -541,20 +541,84 @@ pub fn cmd_etc(ctx: &Ctx, p: &mut dyn crate::resolver::selection::Prompter) -> R
 
 /* ---------------- security ---------------- */
 
-pub fn cmd_security(ctx: &Ctx) -> Result<i32> {
+/// True for a `glsa-check --list` line: it starts with an advisory id like `202401-01`.
+fn is_advisory_line(l: &str) -> bool {
+    let t = l.trim_start().as_bytes();
+    t.len() > 9 && t[..6].iter().all(u8::is_ascii_digit) && t[6] == b'-'
+}
+
+/// The ` ( pkg pkg ... )` part of a `glsa-check --list` line.
+fn glsa_package_part(l: &str) -> Option<&str> {
+    let start = l.rfind(" ( ")? + 3;
+    let end = l.rfind(')').filter(|&e| e >= start)?;
+    Some(&l[start..end])
+}
+
+/// Package names in the parentheses of `glsa-check --list` lines (`... ( dev-libs/foo net-misc/bar )`).
+pub fn glsa_packages(list: &str) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .lines()
+        .filter(|l| is_advisory_line(l))
+        .filter_map(glsa_package_part)
+        .flat_map(|inside| inside.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .filter(|a| crate::resolver::validate_query(a).is_ok() && a.contains('/'))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn cmd_security(ctx: &Ctx, update: bool) -> Result<i32> {
     crate::backend::optional::require_tool(&ctx.exec, "glsa-check", "Install app-portage/gentoolkit.")?;
     let r = ctx.exec.capture("glsa-check", &["--list".into(), "affected".into()])?;
     if !r.outcome.success() {
         return Err(PortError::Precondition(format!("glsa-check failed (exit {})", r.outcome.code())).into());
     }
-    let n = r.stdout.lines().filter(|l| { let t = l.trim_start(); t.len() > 9 && t.as_bytes()[..6].iter().all(u8::is_ascii_digit) && t.as_bytes()[6] == b'-' }).count();
+    let n = r.stdout.lines().filter(|l| is_advisory_line(l)).count();
     print!("{}", r.stdout);
     if n == 0 {
         println!("No advisories affect this system.");
         return Ok(0);
     }
-    println!("\n{n} advisory(ies) affect this system. Review with `glsa-check --dump <id>`; fix with `glsa-check --fix <id>` (port does not run fixes).");
-    Ok(1)
+    if !update {
+        println!("\n{n} advisory(ies) affect this system. Details: `glsa-check --dump <id>`. Update the affected packages: sudo port security --update");
+        return Ok(1);
+    }
+    // only what is installed: an advisory can name packages this system does not have
+    let installed: std::collections::BTreeSet<String> = crate::backend::vdb::scan_names(&ctx.cfg.paths.vdb).iter().map(|p| p.atom()).collect();
+    let pkgs: Vec<String> = glsa_packages(&r.stdout).into_iter().filter(|p| installed.contains(p)).collect();
+    // glsa-check shortens long package lists to three names and "..."
+    let shortened: Vec<&str> = r.stdout.lines().filter(|l| is_advisory_line(l) && glsa_package_part(l).is_some_and(|p| p.contains("..."))).filter_map(|l| l.split_whitespace().next()).collect();
+    if !shortened.is_empty() {
+        println!("\nNote: glsa-check shortened the package list of {}; check the rest with `glsa-check --dump <id>`.", shortened.join(", "));
+    }
+    if pkgs.is_empty() {
+        println!("\nNone of the named packages is installed under that name; see `glsa-check --dump <id>`.");
+        return Ok(1);
+    }
+    if !crate::commands::dry_run() {
+        crate::runner::permissions::require_root(ctx.euid, "security --update", "security --update")?;
+    }
+    let mut args: Vec<String> = ["--ask", "--verbose", "--update", "--oneshot"].iter().map(|s| s.to_string()).collect();
+    if ctx.cfg.output.quiet_build {
+        args.push("--quiet-build=y".into());
+    }
+    args.extend(pkgs.iter().cloned());
+    let wf = crate::workflow::Workflow {
+        name: "Security updates".into(),
+        invocation: "security --update".into(),
+        steps: vec![crate::workflow::CommandStep::new("Update affected packages", "emerge", args)
+            .root()
+            .mode(crate::workflow::RunMode::Progress)
+            .note("--oneshot: @world is not changed; Portage picks the newest version it may install.")],
+        stop_on_failure: true,
+    };
+    let code = crate::commands::run_workflow(ctx, &wf)?;
+    crate::maint::record(ctx, "security --update", &pkgs.join(" "), code);
+    if code == 0 && !crate::commands::dry_run() {
+        println!("Check again: port security (an advisory stays listed when its fix is not in the tree yet).");
+    }
+    Ok(code)
 }
 
 /* ---------------- config check ---------------- */

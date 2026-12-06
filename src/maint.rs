@@ -187,6 +187,153 @@ pub fn cmd_fetch(ctx: &Ctx, packages: &[String], world: bool, build: bool, p: &m
     Ok(code)
 }
 
+/// This binary's path for a unit or cron line; `/usr/bin/port` when it cannot be told.
+pub fn port_path() -> String {
+    std::env::current_exe().ok().and_then(|p| p.to_str().map(String::from)).unwrap_or_else(|| "/usr/bin/port".into())
+}
+
+/// A nightly "sync, then download what the next @world update needs" as text to copy. port writes no
+/// units: where they go and when they run is the admin's call. The morning `port update` then skips the
+/// fresh sync and builds from the downloaded sources.
+pub fn fetch_schedule(port: &str) -> String {
+    format!(
+        "# Nightly: sync, then download the sources the next @world update needs (nothing is built).
+# port writes none of this; copy what you use, as root.
+
+# --- systemd: /etc/systemd/system/port-fetch.service
+[Unit]
+Description=port: sync and download sources for the next update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+# a failed sync still downloads for the current tree
+ExecStart=-{port} --no-tui sync
+ExecStart={port} --no-tui fetch --world
+
+# --- systemd: /etc/systemd/system/port-fetch.timer
+[Unit]
+Description=port: nightly sync and download
+
+[Timer]
+OnCalendar=*-*-* 03:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+
+# enable:  systemctl daemon-reload && systemctl enable --now port-fetch.timer
+# remove:  systemctl disable --now port-fetch.timer; rm /etc/systemd/system/port-fetch.{{service,timer}}
+
+# --- OpenRC / cron instead: crontab -e (as root), one line
+0 3 * * * {port} --no-tui sync </dev/null >/dev/null 2>&1; {port} --no-tui fetch --world </dev/null >/dev/null 2>&1
+"
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// rollback
+
+/// One build of a package in PKGDIR's `Packages` index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub cpv: String,
+    pub version: String,
+    pub build_time: u64,
+    pub size: u64,
+}
+
+/// Builds of `cp` listed in `<pkgdir>/Packages` (Portage's own index), one per version (its newest
+/// build), newest build first.
+pub fn binpkg_builds(pkgdir: &Path, cp: &str) -> Vec<Build> {
+    let text = std::fs::read_to_string(pkgdir.join("Packages")).unwrap_or_default();
+    let mut out: Vec<Build> = Vec::new();
+    for block in text.split("\n\n") {
+        let get = |k: &str| block.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix(": ")).map(str::trim));
+        let Some(cpv) = get("CPV") else { continue };
+        let Some((pcp, version)) = vdb::split_pf(cpv) else { continue };
+        if pcp != cp {
+            continue;
+        }
+        let b = Build { cpv: cpv.to_string(), version, build_time: get("BUILD_TIME").and_then(|t| t.parse().ok()).unwrap_or(0), size: get("SIZE").and_then(|t| t.parse().ok()).unwrap_or(0) };
+        match out.iter_mut().find(|o| o.version == b.version) {
+            Some(o) if o.build_time < b.build_time => *o = b,
+            Some(_) => {}
+            None => out.push(b),
+        }
+    }
+    out.sort_by_key(|b| std::cmp::Reverse(b.build_time));
+    out
+}
+
+/// PKGDIR from `portageq envvar PKGDIR`; Portage's default when it cannot be asked.
+pub fn pkgdir(ctx: &Ctx) -> PathBuf {
+    ctx.exec
+        .capture("portageq", &["envvar".into(), "PKGDIR".into()])
+        .ok()
+        .filter(|r| r.outcome.success())
+        .map(|r| r.stdout.trim().to_string())
+        .filter(|s| s.starts_with('/'))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/cache/binpkgs"))
+}
+
+/// Reinstalls an earlier (or any other) version of an installed package from a binary package
+/// Portage kept in PKGDIR. Nothing is compiled; @world is not changed; nothing is masked.
+pub fn cmd_rollback(ctx: &Ctx, package: &str, p: &mut dyn Prompter) -> Result<i32> {
+    let installed: Vec<vdb::InstalledPkg> = vdb::scan_names(&ctx.cfg.paths.vdb).into_iter().filter(|i| if package.contains('/') { i.atom() == package } else { i.name == package }).collect();
+    let mut cps: Vec<String> = installed.iter().map(|i| i.atom()).collect();
+    cps.dedup();
+    let cp = match cps.as_slice() {
+        [] => return Err(PortError::Precondition(format!("{package} is not installed (rollback goes back from an installed version)")).into()),
+        [one] => one.clone(),
+        many => return Err(PortError::Precondition(format!("{package} is ambiguous: {}; give category/name", many.join(", "))).into()),
+    };
+    let have: Vec<&str> = installed.iter().map(|i| i.version.as_str()).collect();
+    let dir = pkgdir(ctx);
+    let builds: Vec<Build> = binpkg_builds(&dir, &cp).into_iter().filter(|b| !have.contains(&b.version.as_str())).collect();
+    if builds.is_empty() {
+        println!(
+            "No other version of {cp} in {} (installed: {}).\nPortage keeps one per build with FEATURES=\"buildpkg\" (older versions too with binpkg-multi-instance, the default).",
+            dir.display(),
+            have.join(", ")
+        );
+        return Ok(1);
+    }
+    println!("{cp}: installed {}. Binary packages in {}:", have.join(", "), dir.display());
+    for (i, b) in builds.iter().enumerate() {
+        let (y, mo, d, ..) = crate::runner::logging::civil_from_epoch(b.build_time);
+        println!("  {:>2}. {:<20} built {y:04}-{mo:02}-{d:02}  {}", i + 1, b.version, crate::workflow::clean_report::human(b.size));
+    }
+    let sel = p.ask("Install which? (number; Enter cancels): ")?.unwrap_or_default();
+    let Some(b) = sel.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| builds.get(i)) else {
+        println!("Nothing installed.");
+        return Ok(0);
+    };
+    if !dry_run() {
+        require_root(ctx.euid, "rollback", &format!("rollback {cp}"))?;
+    }
+    let wf = Workflow {
+        name: format!("Roll back {cp}"),
+        invocation: format!("rollback {cp}"),
+        steps: vec![CommandStep::new(&format!("Install {} from its binary package", b.cpv), "emerge", s(&["--ask", "--verbose", "--usepkgonly", "--oneshot", &format!("={}", b.cpv)]))
+            .root()
+            .mode(RunMode::Progress)
+            .note("--usepkgonly: nothing is compiled; --oneshot: @world is not changed.")],
+        stop_on_failure: true,
+    };
+    let code = crate::commands::run_workflow(ctx, &wf)?;
+    record(ctx, "rollback", &b.cpv, code);
+    if code == 0 && !dry_run() {
+        println!("Installed {}. The next update upgrades it again; to stay on it, add this line with `sudo port edit package.mask`:\n  >{}", b.cpv, b.cpv);
+    }
+    Ok(code)
+}
+
 // ---------------------------------------------------------------------------------------------
 // overlay
 

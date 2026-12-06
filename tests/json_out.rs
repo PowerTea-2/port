@@ -20,6 +20,8 @@ fn system() -> tempfile::TempDir {
     pkg("app-editors/vim-9.0.0", "sys-libs/ncurses", "3000000");
     pkg("sys-libs/ncurses-6.5", "", "2000000");
     pkg("app-misc/leftover-1", "", "1000");
+    std::fs::write(r.join("vdb/app-editors/vim-9.0.0/IUSE"), "+python X\n").unwrap();
+    std::fs::write(r.join("vdb/app-editors/vim-9.0.0/USE"), "python amd64\n").unwrap();
     std::fs::create_dir_all(r.join("profiles/base")).unwrap();
     std::fs::write(r.join("profiles/base/packages"), "*sys-libs/ncurses\n").unwrap();
     std::fs::create_dir_all(r.join("etc/portage")).unwrap();
@@ -80,6 +82,14 @@ fn read_only_commands_speak_json() {
     assert_eq!(w["required_by"][0]["package"], "app-editors/vim-9.0.0", "{w}");
     let h = json(r, &["history"]);
     assert_eq!((h["merges"][0]["package"].as_str(), h["merges"][0]["duration_secs"].as_u64()), (Some("app-editors/vim-9.0.0"), Some(60)), "{h}");
+    let i = json(r, &["info", "app-editors/vim", "--uses", "--deps", "--rdeps"]);
+    assert_eq!((i["package"].as_str(), i["installed"][0].as_str(), i["available"][1]["version"].as_str()), (Some("app-editors/vim"), Some("9.0.0"), Some("9.1.0")), "{i}");
+    assert_eq!((i["instances"][0]["use"]["python"].as_bool(), i["instances"][0]["use"]["X"].as_bool()), (Some(true), Some(false)), "{i}");
+    assert_eq!(i["instances"][0]["dependencies"]["RDEPEND"][0], "sys-libs/ncurses", "{i}");
+    let t = json(r, &["tune"]);
+    assert_eq!(t["result"], "not_enough_data", "{t}");
+    let v = json(r, &["verify", "app-editors/vim"]);
+    assert_eq!(v["found"], false, "{v}");
     let e = json(r, &["etc"]);
     assert!(e["pending"][0]["update"].as_str().unwrap().ends_with("._cfg0000_make.conf"), "{e}");
 }

@@ -93,12 +93,18 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         Some(Command::Doctor { report: false, .. }) => crate::extras::cmd_doctor(ctx),
         Some(Command::Doctor { report: true, log }) => crate::extras::cmd_doctor_report(ctx, log.as_deref()),
         Some(Command::Edit { file }) => crate::extras::cmd_edit(ctx, &file),
-        Some(Command::Security) => crate::extras::cmd_security(ctx),
+        Some(Command::Security { update }) => crate::extras::cmd_security(ctx, update),
         Some(Command::Moo) => crate::extras::cmd_moo(),
         Some(Command::Tip) => crate::extras::cmd_tip(),
         Some(Command::Completions { shell }) => {
-            let mut c = crate::entry::command();
-            clap_complete::generate(shell, &mut c, crate::entry::bin_name(), &mut std::io::stdout());
+            print!("{}", crate::completion::script(shell, crate::entry::command(), crate::entry::bin_name()));
+            Ok(0)
+        }
+        Some(Command::Rollback { package }) => crate::maint::cmd_rollback(ctx, &package, &mut p),
+        Some(Command::Packages { installed, prefix }) => {
+            for n in crate::completion::package_names(&ctx.cfg, installed, &prefix) {
+                println!("{n}");
+            }
             Ok(0)
         }
         Some(Command::Man) => {
@@ -130,7 +136,11 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         Some(Command::Size { top }) => cmd_size(ctx, top),
         Some(Command::Debug { action: crate::cli::DebugAction::Vdb { package } }) => cmd_debug_vdb(ctx, &package),
         Some(Command::Resume { skipfirst, list }) => crate::maint::cmd_resume(ctx, skipfirst, list, &mut p),
-        Some(Command::Fetch { packages, world, build }) => crate::maint::cmd_fetch(ctx, &packages, world, build, &mut p),
+        Some(Command::Fetch { schedule: true, .. }) => {
+            print!("{}", crate::maint::fetch_schedule(&crate::maint::port_path()));
+            Ok(0)
+        }
+        Some(Command::Fetch { packages, world, build, .. }) => crate::maint::cmd_fetch(ctx, &packages, world, build, &mut p),
         Some(Command::Overlay { action }) => match action {
             crate::cli::OverlayAction::List { available, query } => crate::maint::cmd_overlay_list(ctx, available, query.as_deref()),
             crate::cli::OverlayAction::Enable { names } => crate::maint::cmd_overlay_enable(ctx, &names, &mut p),

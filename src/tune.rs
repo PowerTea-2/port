@@ -19,7 +19,8 @@ pub fn confidence(runs: usize) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Profile {
     Fast,
     #[default]
@@ -278,13 +279,14 @@ pub fn load_runs(path: &Path) -> Vec<RunRecord> {
 
 /* ---------- the advisor ---------- */
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
 pub enum Advice {
     NotEnoughData { have: usize, need: usize },
     Suggestion(Suggestion),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Suggestion {
     pub runs: usize,
     pub confidence: &'static str,

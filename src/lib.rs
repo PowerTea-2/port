@@ -2,6 +2,7 @@
 pub mod backend;
 pub mod cli;
 pub mod commands;
+pub mod completion;
 pub mod config;
 pub mod elevate;
 pub mod emerge_guard;

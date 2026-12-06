@@ -201,3 +201,72 @@ fn install_menu_asks_for_the_binary_package_policy() {
     assert!(s.1.iter().any(|l| l.contains("--usepkgonly") && l.contains("no compiling")));
     assert!(s.1.iter().any(|l| l.contains("<- current")));
 }
+
+#[test]
+fn security_update_updates_only_installed_named_packages() {
+    let e = Env::new();
+    e.installed("dev-libs/openssl-3.0.1", "", "", "gentoo");
+    e.installed("net-misc/curl-8.0.0", "", "", "gentoo");
+    e.tool(
+        "glsa-check",
+        "echo '202401-01 [A] OpenSSL: Multiple ( dev-libs/openssl )'\necho '202402-07 [N] cURL, libcurl: x ( net-misc/curl net-misc/notinstalled )'\necho 'not an advisory ( evil/thing )'",
+    );
+    e.tool("emerge", "exit 0");
+    let ctx = e.ctx();
+    assert_eq!(port_cli::extras::cmd_security(&ctx, false).unwrap(), 1, "listing alone runs no emerge");
+    assert!(e.calls().iter().all(|c| !c.starts_with("emerge")));
+    assert_eq!(port_cli::extras::cmd_security(&ctx, true).unwrap(), 0);
+    let c: Vec<String> = e.calls().into_iter().filter(|c| c.starts_with("emerge")).collect();
+    assert_eq!(c, ["emerge --ask --verbose --update --oneshot --quiet-build=y dev-libs/openssl net-misc/curl"]);
+    assert_eq!(e.actions().last().unwrap().command, "security --update");
+    // a user gets the sudo hint, not an emerge
+    let user = Ctx { euid: 1000, ..e.ctx() };
+    assert!(port_cli::extras::cmd_security(&user, true).unwrap_err().to_string().contains("security --update"));
+    assert_eq!(port_cli::extras::glsa_packages("202401-01 [N] x ( c/d a/b ; $(x) )\nheader ( e/f )"), ["a/b", "c/d"]);
+}
+
+#[test]
+fn fetch_schedule_is_text_only() {
+    let s = maint::fetch_schedule("/usr/bin/port");
+    assert!(s.contains("ExecStart=-/usr/bin/port --no-tui sync\nExecStart=/usr/bin/port --no-tui fetch --world\n"), "{s}");
+    assert!(s.contains("OnCalendar=") && s.contains("Persistent=true"));
+    let cron: Vec<&str> = s.lines().filter(|l| l.starts_with("0 3 * * * ")).collect();
+    assert_eq!(cron.len(), 1);
+    assert!(cron[0].contains("fetch --world </dev/null"), "cron must not wait on stdin");
+}
+
+#[test]
+fn rollback_installs_an_older_build_from_pkgdir() {
+    let e = Env::new();
+    e.installed("app-editors/vim-9.1.0", "", "", "gentoo");
+    e.installed("app-misc/foo-1", "", "", "gentoo");
+    e.installed("dev-libs/foo-2", "", "", "gentoo");
+    let pkgdir = e.p("binpkgs");
+    std::fs::create_dir_all(&pkgdir).unwrap();
+    std::fs::write(
+        pkgdir.join("Packages"),
+        "ARCH: amd64\nVERSION: 0\n\nBUILD_ID: 1\nBUILD_TIME: 1700000000\nCPV: app-editors/vim-9.0.2\nSIZE: 1048576\n\n\
+         BUILD_ID: 2\nBUILD_TIME: 1700100000\nCPV: app-editors/vim-9.0.2\nSIZE: 2097152\n\n\
+         BUILD_ID: 1\nBUILD_TIME: 1710000000\nCPV: app-editors/vim-9.1.0\nSIZE: 1\n\n\
+         BUILD_ID: 1\nBUILD_TIME: 1690000000\nCPV: app-editors/vim-8.2.1-r1\nSIZE: 1\n\n\
+         BUILD_ID: 1\nBUILD_TIME: 1710000000\nCPV: app-editors/vim-core-9.0\nSIZE: 1\n",
+    )
+    .unwrap();
+    let b = maint::binpkg_builds(&pkgdir, "app-editors/vim");
+    assert_eq!(b.iter().map(|x| (x.version.as_str(), x.build_time)).collect::<Vec<_>>(), [("9.1.0", 1710000000), ("9.0.2", 1700100000), ("8.2.1-r1", 1690000000)], "newest build per version, other packages out");
+    e.tool("portageq", &format!("echo '{}'", pkgdir.display()));
+    e.tool("emerge", "exit 0");
+    let ctx = e.ctx();
+    // Enter cancels; the installed 9.1.0 is not offered, so 1 is 9.0.2
+    assert_eq!(maint::cmd_rollback(&ctx, "vim", &mut answers(&[""])).unwrap(), 0);
+    assert!(e.calls().iter().all(|c| !c.starts_with("emerge")));
+    assert_eq!(maint::cmd_rollback(&ctx, "vim", &mut answers(&["1"])).unwrap(), 0);
+    let c: Vec<String> = e.calls().into_iter().filter(|c| c.starts_with("emerge")).collect();
+    assert_eq!(c, ["emerge --ask --verbose --usepkgonly --oneshot =app-editors/vim-9.0.2"]);
+    assert_eq!(e.actions().last().map(|a| (a.command.as_str(), a.detail.as_str())), Some(("rollback", "app-editors/vim-9.0.2")));
+    assert!(maint::cmd_rollback(&ctx, "foo", &mut answers(&[])).unwrap_err().to_string().contains("ambiguous"));
+    assert!(maint::cmd_rollback(&ctx, "nano", &mut answers(&[])).unwrap_err().to_string().contains("not installed"));
+    assert_eq!(maint::cmd_rollback(&ctx, "app-misc/foo", &mut answers(&[])).unwrap(), 1, "no binary package: says so");
+    let user = Ctx { euid: 1000, ..e.ctx() };
+    assert!(maint::cmd_rollback(&user, "vim", &mut answers(&["1"])).unwrap_err().to_string().contains("rollback"));
+}

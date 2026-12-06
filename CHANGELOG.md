@@ -25,8 +25,17 @@
   dashboard shows the count. Menu: "Available updates".
 - `port etc`: pending `._cfg*` updates with a diff each; as root then dispatch-conf after a yes.
 - `port size [--top N]`: biggest installed packages and the total per repository (vdb only).
+- `port security --update`: updates the installed packages the affected advisories name
+  (`emerge --ask --update --oneshot`, @world unchanged). Menu: System maintenance.
+- `port fetch --schedule`: prints a nightly systemd timer / cron line (sync, then `fetch --world`);
+  port writes no units. Menu: "Fetch sources first" → `nightly`.
+- `port rollback <pkg>`: lists the other versions of an installed package that PKGDIR's `Packages`
+  index holds, then installs the chosen one (`emerge --usepkgonly --oneshot`); prints the
+  `package.mask` line that keeps it. Menu: System maintenance.
+- Shell completion of package names (bash, zsh, fish): from the repositories and the vdb, no eix;
+  `remove`, `rebuild`, `why` and `rollback` complete installed packages only.
 - `port news read`: unread news in `less` (no shell escapes), marked read; the menu offers it.
-- `--json` for `search`, `why`, `history`, `updates`, `orphans`, `size`, `etc`.
+- `--json` for `search`, `info`, `why`, `history`, `verify`, `tune`, `updates`, `orphans`, `size`, `etc`.
 - `contrib/measure-search.sh`: read-only timing of one vs two eix processes for search, on your machine.
 - `port orphans`: packages nothing needs (not in @world/@system, no dependent), with why; a read-only
   preview of depclean. Menu: System maintenance.

@@ -150,11 +150,11 @@ fn restricted_sudo_policy_refuses_edit_and_raw_emerge_under_sudo() {
 fn security_lists_and_exit_code_reflects_findings() {
     let (d, ctx) = env();
     write_script(&d.path().join("bin"), "glsa-check", &format!("echo \"$@\" > '{}/glsa.args'\necho '202401-01 [N] foo ( 1.0 )'", d.path().display()));
-    assert_eq!(cmd_security(&ctx).unwrap(), 1);
+    assert_eq!(cmd_security(&ctx, false).unwrap(), 1);
     let a = std::fs::read_to_string(d.path().join("glsa.args")).unwrap();
     assert_eq!(a.trim(), "--list affected", "read-only invocation only");
     write_script(&d.path().join("bin"), "glsa-check", "exit 0");
-    assert_eq!(cmd_security(&ctx).unwrap(), 0);
+    assert_eq!(cmd_security(&ctx, false).unwrap(), 0);
 }
 
 #[test]

@@ -15,7 +15,7 @@ pub struct Cli {
     /// Resolve and preview only: print what would run and exit 0 without changing anything
     #[arg(long, global = true, alias = "check")]
     pub dry_run: bool,
-    /// Machine-readable output for check, doctor (and doctor --report), world, stats, news, clean --report and autounmask list
+    /// Machine-readable output for the read-only commands (search, updates, orphans, size, etc, why, history, check, doctor, world, stats, news, ...)
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -80,14 +80,32 @@ pub enum Command {
     },
     /// Edit a file under /etc/portage like sudoedit: your editor as you, then a diff and y/N (needs root)
     Edit { file: String },
-    /// List GLSA security advisories affecting this system (read-only)
-    Security,
+    /// GLSA security advisories affecting this system; --update updates the affected packages
+    Security {
+        /// Update the installed packages the advisories name (emerge --update --oneshot; asks first)
+        #[arg(long)]
+        update: bool,
+    },
     /// A cow says moo
     Moo,
     /// One tip about port
     Tip,
-    /// Print a shell completion script
+    /// Reinstall an earlier version of an installed package from a binary package in PKGDIR (no compiling)
+    Rollback {
+        /// Installed package: name or category/name
+        package: String,
+    },
+    /// Print a shell completion script (subcommands, options and package names)
     Completions { shell: clap_complete::Shell },
+    /// (internal) Package names for shell completion: bare names and category/name starting with PREFIX
+    #[command(name = "__packages", hide = true)]
+    Packages {
+        /// Installed packages only
+        #[arg(long)]
+        installed: bool,
+        #[arg(default_value = "")]
+        prefix: String,
+    },
     /// Print the man page (roff) to stdout
     Man,
     /// Advisory build-parallelism estimate from recorded runs (never edits any file)
@@ -135,6 +153,9 @@ pub enum Command {
         /// After fetching, build offline (fails instead of downloading anything)
         #[arg(long)]
         build: bool,
+        /// Print a nightly systemd timer and a cron line (sync, then fetch --world); writes nothing
+        #[arg(long, conflicts_with_all = ["packages", "world", "build"])]
+        schedule: bool,
     },
     /// List, enable or disable overlays (eselect repository), then sync the enabled one
     Overlay {

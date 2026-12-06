@@ -76,6 +76,9 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
         Some((pn, _)) if atom.starts_with(|c: char| "=~<>".contains(c)) => format!("{cat}/{pn}"),
         _ => format!("{cat}/{name}"),
     };
+    if crate::jsonout::on() {
+        return info_json(ctx, a, &atom, &key, &installed);
+    }
     println!("{atom}");
     if ctx.exec.which("eix").is_some() {
         let src = EixSource { exec: &ctx.exec };
@@ -176,6 +179,53 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
         println!("\n── {title} ──");
         ctx.exec.run_inherit("equery", &[sub.to_string(), atom.clone()])?;
     }
+    Ok(0)
+}
+
+/// `port info --json`: the eix record, plus per installed instance the requested vdb sections.
+/// For a package that is not installed the sections need equery, which has no JSON: refused.
+fn info_json(ctx: &Ctx, a: &InfoArgs, atom: &str, key: &str, installed: &[vdb::InstalledPkg]) -> Result<i32> {
+    use serde_json::{json, Map, Value};
+    let found = if ctx.exec.which("eix").is_some() { EixSource { exec: &ctx.exec }.search(key, SearchMode::Atom).ok().and_then(|f| f.into_iter().next()) } else { None };
+    let inst: Vec<(String, std::path::PathBuf)> = vdb::instances(&ctx.cfg.paths.vdb)
+        .into_iter()
+        .filter(|(cpv, _)| cpv.split_once('/').and_then(|(c, pf)| vdb::split_pf(pf).map(|(n, _)| format!("{c}/{n}"))).as_deref() == Some(key))
+        .collect();
+    if inst.is_empty() && (a.deps || a.rdeps || a.uses || a.files) {
+        return Err(PortError::Precondition(format!("{key} is not installed: --json covers --deps/--rdeps/--uses/--files of installed packages (the rest comes from equery, which has no JSON)")).into());
+    }
+    let instances: Vec<Value> = inst
+        .iter()
+        .map(|(cpv, dir)| {
+            let mut o = Map::new();
+            o.insert("cpv".into(), json!(cpv));
+            if a.deps {
+                o.insert("dependencies".into(), Value::Object(vdb::deps_of(dir).into_iter().map(|(var, atoms)| (var.to_string(), json!(atoms))).collect()));
+            }
+            if a.uses {
+                let on: Vec<String> = vdb::read_var(dir, "USE").unwrap_or_default().split_whitespace().map(String::from).collect();
+                let flags: Map<String, Value> = vdb::read_var(dir, "IUSE").unwrap_or_default().split_whitespace().map(|f| f.trim_start_matches(['+', '-'])).map(|f| (f.to_string(), json!(on.iter().any(|u| u == f)))).collect();
+                o.insert("use".into(), Value::Object(flags));
+            }
+            if a.files {
+                o.insert("files".into(), json!(vdb::contents(dir).into_iter().filter(|(k, _)| k != "dir").map(|(_, p)| p).collect::<Vec<_>>()));
+            }
+            Value::Object(o)
+        })
+        .collect();
+    let mut out = json!({
+        "atom": atom,
+        "package": key,
+        "installed": vdb::versions_of(installed, key),
+        "description": found.as_ref().map(|c| c.description.clone()),
+        "homepage": found.as_ref().map(|c| c.homepage.clone()),
+        "available": found.as_ref().map(|c| c.versions.iter().map(|v| json!({ "version": v.id, "repository": v.repository, "slot": v.slot, "keywords": v.keywords, "masks": v.masks })).collect::<Vec<_>>()),
+        "instances": instances,
+    });
+    if a.rdeps {
+        out["required_by"] = json!(vdb::reverse_deps(&ctx.cfg.paths.vdb, key).into_iter().map(|(r, via)| json!({ "package": r, "via": via })).collect::<Vec<_>>());
+    }
+    crate::jsonout::emit(&out);
     Ok(0)
 }
 
@@ -310,6 +360,10 @@ pub fn cmd_verify(ctx: &Ctx, a: &VerifyArgs) -> Result<i32> {
         })
         .max_by_key(|r| r.start);
     let Some(rec) = rec else {
+        if crate::jsonout::on() {
+            crate::jsonout::emit(&serde_json::json!({ "package": a.package, "found": false }));
+            return Ok(1);
+        }
         println!("No port rebuild of '{}' found in the journal ({}).", a.package, journal_files(ctx).iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
         if ctx.euid != 0 {
             println!("Rebuilds made before v0.3.1 were journaled in root's home; try:  sudo port verify {}", a.package);
@@ -333,6 +387,10 @@ pub fn cmd_verify(ctx: &Ctx, a: &VerifyArgs) -> Result<i32> {
     let versions: Vec<String> = installed.iter().filter(|p| p.category == cat && p.name == pn && (rec.slot.is_empty() || p.slot == rec.slot)).map(|p| p.version.clone()).collect();
     let entry = verify::read_entry(&ctx.cfg.paths.vdb.join(cat).join(format!("{pn}-{}", versions.first().cloned().unwrap_or_else(|| rec.installed_version.clone()))));
     let checks = verify::verify(rec, &versions, &entry);
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::json!({ "package": rec.atom, "found": true, "ok": verify::all_ok(&checks), "checks": checks }));
+        return Ok(if verify::all_ok(&checks) { 0 } else { 1 });
+    }
     println!("{}", verify::render(rec, &checks));
     Ok(if verify::all_ok(&checks) { 0 } else { 1 })
 }
@@ -752,9 +810,15 @@ pub fn cmd_tune(ctx: &Ctx, a: &crate::cli::TuneArgs) -> Result<i32> {
         TuneProfile::Quiet => crate::tune::Profile::Quiet,
     };
     if !ctx.cfg.tuning.collect {
-        println!("Collection is off ([tuning] collect = false); showing what is already recorded.");
+        let note = "Collection is off ([tuning] collect = false); showing what is already recorded.";
+        if crate::jsonout::on() { eprintln!("{note}") } else { println!("{note}") }
     }
     let runs = crate::tune::load_runs(&tuning_path(ctx));
-    print!("{}", crate::tune::render(&crate::tune::advise(&runs, profile)));
+    let advice = crate::tune::advise(&runs, profile);
+    if crate::jsonout::on() {
+        crate::jsonout::emit(&serde_json::to_value(&advice)?);
+        return Ok(0);
+    }
+    print!("{}", crate::tune::render(&advice));
     Ok(0)
 }

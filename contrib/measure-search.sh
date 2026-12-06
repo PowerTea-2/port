@@ -1,7 +1,8 @@
 #!/bin/bash
 # Read-only measurement for one question: should `port search` run ONE eix process
 # (`-s Q -o -f -s Q`) instead of two in parallel (`-s Q` and `-f -s Q`)?
-# Also times `port updates` / `port orphans` / `port search` and the eix calls behind them.
+# Also times `port updates` / `port orphans` / `port search`, the package-name completion
+# (`port __packages`, what <Tab> runs) and the eix calls behind them.
 #
 #   contrib/measure-search.sh [query ...]          # default queries: vim llvm firefox qt
 #
@@ -56,7 +57,7 @@ echo "updates eix sees: $(eix -u --only-names 2>/dev/null | grep -c /)"
 if [ -x "$PORT" ]; then
 	echo
 	echo "== port ($PORT)"
-	for c in "updates" "orphans" "search ${QUERIES[0]}" "check"; do
+	for c in "updates" "orphans" "search ${QUERIES[0]}" "check" "__packages fi"; do
 		printf '%-36s %8s\n' "port $c" "$(ms "$PORT --no-tui $c")"
 	done
 	echo

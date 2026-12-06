@@ -29,6 +29,121 @@ pub fn ask_binpkg(p: &mut dyn Prompter, current: BinpkgMode) -> Result<BinpkgMod
     }
 }
 
+/// System maintenance: a numbered list of tools; several can be chosen at once ("1,4").
+fn maintenance(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
+    const TOOLS: [&str; 21] = [
+        "Dependency cleanup",
+        "Preserved library rebuild",
+        "Clean distfiles",
+        "Health checks",
+        "Sync repositories",
+        "Rebuild an installed package (choose compiler flags)",
+        "Resume an interrupted emerge",
+        "Fetch sources first (optionally build offline)",
+        "Clean old binary packages",
+        "Clean build logs",
+        "CPU flags for this machine",
+        "Patches (list, add, remove)",
+        "Autounmask entries (list, revert, tidy)",
+        "Unread news",
+        "Bug report (paste-ready)",
+        "Doctor (environment check)",
+        "Orphaned packages (what dependency cleanup would remove)",
+        "Pending config updates (diffs, then dispatch-conf)",
+        "Biggest installed packages",
+        "Security advisories (then update the affected packages)",
+        "Roll back a package (earlier binary package, no compiling)",
+    ];
+    p.say("System maintenance:");
+    for (i, t) in TOOLS.iter().enumerate() {
+        p.say(&format!("  {:>2}. {t}", i + 1));
+    }
+    let sel = p.ask("Select (e.g. 1 or 1,4; Enter returns): ")?.unwrap_or_default();
+    if sel.trim().is_empty() {
+        return Ok(0);
+    }
+    let ix = crate::resolver::selection::parse_selection(&sel, TOOLS.len(), false)?;
+    let mut last = 0;
+    for i in ix {
+        last = match i {
+            1 => cmd_clean(ctx, &CleanArgs::default())?,
+            2 => cmd_clean(ctx, &CleanArgs { preserved: true, ..Default::default() })?,
+            3 => {
+                let deep = yes(p, "Deep clean (keep only files of installed versions)? [y/N] ")?;
+                cmd_clean(ctx, &CleanArgs { distfiles: true, deep, ..Default::default() })?
+            }
+            4 => cmd_check(ctx, false)?,
+            5 => cmd_sync(ctx)?,
+            6 => match words(p, "Installed package to rebuild: ").first() {
+                Some(q) => cmd_rebuild(ctx, q, Vec::new(), p)?,
+                None => 0,
+            },
+            7 => crate::maint::cmd_resume(ctx, false, false, p)?,
+            8 => {
+                let w = words(p, "Packages to fetch (or 'world'; 'nightly' shows a timer to do it overnight): ");
+                if w.is_empty() {
+                    0
+                } else if w == ["nightly"] {
+                    p.say(&crate::maint::fetch_schedule(&crate::maint::port_path()));
+                    0
+                } else {
+                    let world = w.len() == 1 && (w[0] == "world" || w[0] == "@world");
+                    let build = yes(p, "Then build them with downloads disabled? [y/N] ")?;
+                    crate::maint::cmd_fetch(ctx, if world { &[] } else { &w }, world, build, p)?
+                }
+            }
+            9 => {
+                let deep = yes(p, "Deep clean (keep only binaries of installed versions)? [y/N] ")?;
+                cmd_clean(ctx, &CleanArgs { binpkgs: true, deep, ..Default::default() })?
+            }
+            10 => cmd_clean(ctx, &CleanArgs { logs: true, ..Default::default() })?,
+            11 => crate::maint::cmd_cpuflags(ctx)?,
+            12 => {
+                crate::patches::cmd_patch_list(ctx)?;
+                let w = words(p, "a <package> <file> to add, r <number> to remove, Enter returns: ");
+                match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                    ["a", pkg, file] => crate::patches::cmd_patch_add(ctx, pkg, std::path::Path::new(file), false, p)?,
+                    ["r", target] => crate::patches::cmd_patch_remove(ctx, target, p)?,
+                    _ => 0,
+                }
+            }
+            13 => {
+                cmd_autounmask(ctx, &AutounmaskArgs { action: Some(crate::cli::AutounmaskAction::List), packages: vec![], revert: false, list: false, tidy: false }, p)?;
+                let w = words(p, "r <number|package> to revert, t to tidy, Enter returns: ");
+                let action = match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                    ["r", rest @ ..] if !rest.is_empty() => Some(crate::cli::AutounmaskAction::Revert { targets: rest.iter().map(|s| s.to_string()).collect(), all: false }),
+                    ["t"] => Some(crate::cli::AutounmaskAction::Tidy),
+                    _ => None,
+                };
+                match action {
+                    Some(a) => cmd_autounmask(ctx, &AutounmaskArgs { action: Some(a), packages: vec![], revert: false, list: false, tidy: false }, p)?,
+                    None => 0,
+                }
+            }
+            14 => {
+                let c = cmd_news(ctx)?;
+                let unread = ctx.exec.capture("eselect", &["news".into(), "count".into(), "new".into()]).is_ok_and(|r| r.stdout.trim() != "0");
+                if unread && yes(p, "Read them now (they are marked read)? [y/N] ")? { cmd_news_read(ctx)? } else { c }
+            }
+            15 => crate::extras::cmd_doctor_report(ctx, None)?,
+            16 => crate::extras::cmd_doctor(ctx)?,
+            17 => cmd_orphans(ctx)?,
+            18 => crate::extras::cmd_etc(ctx, p)?,
+            19 => cmd_size(ctx, 20)?,
+            21 => match words(p, "Installed package to roll back: ").first() {
+                Some(q) => crate::maint::cmd_rollback(ctx, q, p)?,
+                None => 0,
+            },
+            _ => {
+                let c = crate::extras::cmd_security(ctx, false)?;
+                if c == 1 && ctx.euid == 0 && yes(p, "Update the affected packages now? [y/N] ")? { crate::extras::cmd_security(ctx, true)? } else { c }
+            }
+        };
+        if last != 0 && ctx.cfg.behavior.stop_on_failure { break; }
+    }
+    Ok(last)
+}
+
 pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: BinpkgMode) -> Result<i32> {
     match item {
         MenuItem::Update => {
@@ -61,106 +176,7 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
             }
         }
         MenuItem::History => cmd_history(ctx, &HistoryArgs { limit: 20, native: false }),
-        MenuItem::Maintenance => {
-            const TOOLS: [&str; 19] = [
-                "Dependency cleanup",
-                "Preserved library rebuild",
-                "Clean distfiles",
-                "Health checks",
-                "Sync repositories",
-                "Rebuild an installed package (choose compiler flags)",
-                "Resume an interrupted emerge",
-                "Fetch sources first (optionally build offline)",
-                "Clean old binary packages",
-                "Clean build logs",
-                "CPU flags for this machine",
-                "Patches (list, add, remove)",
-                "Autounmask entries (list, revert, tidy)",
-                "Unread news",
-                "Bug report (paste-ready)",
-                "Doctor (environment check)",
-                "Orphaned packages (what dependency cleanup would remove)",
-                "Pending config updates (diffs, then dispatch-conf)",
-                "Biggest installed packages",
-            ];
-            p.say("System maintenance:");
-            for (i, t) in TOOLS.iter().enumerate() {
-                p.say(&format!("  {:>2}. {t}", i + 1));
-            }
-            let sel = p.ask("Select (e.g. 1 or 1,4; Enter returns): ")?.unwrap_or_default();
-            if sel.trim().is_empty() {
-                return Ok(0);
-            }
-            let ix = crate::resolver::selection::parse_selection(&sel, TOOLS.len(), false)?;
-            let mut last = 0;
-            for i in ix {
-                last = match i {
-                    1 => cmd_clean(ctx, &CleanArgs::default())?,
-                    2 => cmd_clean(ctx, &CleanArgs { preserved: true, ..Default::default() })?,
-                    3 => {
-                        let deep = yes(p, "Deep clean (keep only files of installed versions)? [y/N] ")?;
-                        cmd_clean(ctx, &CleanArgs { distfiles: true, deep, ..Default::default() })?
-                    }
-                    4 => cmd_check(ctx, false)?,
-                    5 => cmd_sync(ctx)?,
-                    6 => match words(p, "Installed package to rebuild: ").first() {
-                        Some(q) => cmd_rebuild(ctx, q, Vec::new(), p)?,
-                        None => 0,
-                    },
-                    7 => crate::maint::cmd_resume(ctx, false, false, p)?,
-                    8 => {
-                        let w = words(p, "Packages to fetch (or 'world'): ");
-                        if w.is_empty() {
-                            0
-                        } else {
-                            let world = w.len() == 1 && (w[0] == "world" || w[0] == "@world");
-                            let build = yes(p, "Then build them with downloads disabled? [y/N] ")?;
-                            crate::maint::cmd_fetch(ctx, if world { &[] } else { &w }, world, build, p)?
-                        }
-                    }
-                    9 => {
-                        let deep = yes(p, "Deep clean (keep only binaries of installed versions)? [y/N] ")?;
-                        cmd_clean(ctx, &CleanArgs { binpkgs: true, deep, ..Default::default() })?
-                    }
-                    10 => cmd_clean(ctx, &CleanArgs { logs: true, ..Default::default() })?,
-                    11 => crate::maint::cmd_cpuflags(ctx)?,
-                    12 => {
-                        crate::patches::cmd_patch_list(ctx)?;
-                        let w = words(p, "a <package> <file> to add, r <number> to remove, Enter returns: ");
-                        match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                            ["a", pkg, file] => crate::patches::cmd_patch_add(ctx, pkg, std::path::Path::new(file), false, p)?,
-                            ["r", target] => crate::patches::cmd_patch_remove(ctx, target, p)?,
-                            _ => 0,
-                        }
-                    }
-                    13 => {
-                        cmd_autounmask(ctx, &AutounmaskArgs { action: Some(crate::cli::AutounmaskAction::List), packages: vec![], revert: false, list: false, tidy: false }, p)?;
-                        let w = words(p, "r <number|package> to revert, t to tidy, Enter returns: ");
-                        let action = match w.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                            ["r", rest @ ..] if !rest.is_empty() => Some(crate::cli::AutounmaskAction::Revert { targets: rest.iter().map(|s| s.to_string()).collect(), all: false }),
-                            ["t"] => Some(crate::cli::AutounmaskAction::Tidy),
-                            _ => None,
-                        };
-                        match action {
-                            Some(a) => cmd_autounmask(ctx, &AutounmaskArgs { action: Some(a), packages: vec![], revert: false, list: false, tidy: false }, p)?,
-                            None => 0,
-                        }
-                    }
-                    14 => {
-                        let c = cmd_news(ctx)?;
-                        let unread = ctx.exec.capture("eselect", &["news".into(), "count".into(), "new".into()]).is_ok_and(|r| r.stdout.trim() != "0");
-                        if unread && yes(p, "Read them now (they are marked read)? [y/N] ")? { cmd_news_read(ctx)? } else { c }
-                    }
-                    15 => crate::extras::cmd_doctor_report(ctx, None)?,
-                    16 => crate::extras::cmd_doctor(ctx)?,
-                    17 => cmd_orphans(ctx)?,
-                    18 => crate::extras::cmd_etc(ctx, p)?,
-                    _ => cmd_size(ctx, 20)?,
-                };
-                if last != 0 && ctx.cfg.behavior.stop_on_failure { break; }
-            }
-            Ok(last)
-        }
+        MenuItem::Maintenance => maintenance(ctx, p),
         MenuItem::UseFlags => {
             let Some(pkg) = words(p, "Package: ").first().cloned() else { return Ok(0) };
             crate::maint::cmd_use(ctx, &pkg, &[], false, p)?;
