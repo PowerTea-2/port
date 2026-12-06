@@ -145,6 +145,9 @@ pub struct UpdateConfig {
     pub keep_going: bool,
     /// Pass --backtrack=N (Portage default is 10); raise it for hard dependency graphs.
     pub backtrack: Option<u32>,
+    /// `port update` skips the sync when every repository synced less than this many hours ago
+    /// (0 = always sync; `port update --sync` and `port sync` always sync).
+    pub min_sync_hours: u32,
 }
 impl Default for UpdateConfig {
     fn default() -> Self {
@@ -159,6 +162,7 @@ impl Default for UpdateConfig {
             changed_use: false,
             keep_going: false,
             backtrack: None,
+            min_sync_hours: 12,
         }
     }
 }
@@ -188,6 +192,8 @@ pub struct OutputConfig {
     pub quiet_build: bool,
     pub save_session_logs: bool,
     pub timestamps: bool,
+    /// Keep the newest N session logs (0 = keep all).
+    pub keep_session_logs: usize,
 }
 impl Default for OutputConfig {
     fn default() -> Self {
@@ -195,6 +201,7 @@ impl Default for OutputConfig {
             quiet_build: true,
             save_session_logs: true,
             timestamps: true,
+            keep_session_logs: 100,
         }
     }
 }
@@ -560,16 +567,16 @@ impl Config {
     pub fn to_toml_like(&self) -> String {
         format!(
             "[ui]\ntheme = {:?}\nanimations = {}\nshow_package_details = {}\nshow_recent_output = {}\ncompact_install = {}\n\n\
-             [update]\nsync = {}\neix_update = {}\ndeep = {}\nnewuse = {}\nwith_bdeps = {}\ndepclean = {}\npreserved_rebuild = {}\nchanged_use = {}\nkeep_going = {}\n\n\
+             [update]\nsync = {}\neix_update = {}\ndeep = {}\nnewuse = {}\nwith_bdeps = {}\ndepclean = {}\npreserved_rebuild = {}\nchanged_use = {}\nkeep_going = {}\nmin_sync_hours = {}\n\n\
              [resolver]\nuse_eix = {}\nfuzzy_matching = {}\nfuzzy_distance = {}\nauto_select_exact = {}\n\n\
-             [output]\nquiet_build = {}\nsave_session_logs = {}\ntimestamps = {}\n\n\
+             [output]\nquiet_build = {}\nsave_session_logs = {}\ntimestamps = {}\nkeep_session_logs = {}\n\n\
              [behavior]\nstop_on_failure = {}\nconfirm_removals = {}\nautounmask = {}\n\n[autounmask]\nkeywords = {:?}\nauto_apply = {}\n\n[install]\nnoreplace = {}\nexplain_failures = {}\n\n[scheduler]\nread_during_merge = {}\n\n[binpkg]\nmode = {:?}\n\n[history]\nmax_bytes = {}\n",
             self.ui.theme, self.ui.animations, self.ui.show_package_details, self.ui.show_recent_output,
             self.ui.compact_install, self.update.sync, self.update.eix_update, self.update.deep,
-            self.update.newuse, self.update.with_bdeps, self.update.depclean, self.update.preserved_rebuild, self.update.changed_use, self.update.keep_going,
+            self.update.newuse, self.update.with_bdeps, self.update.depclean, self.update.preserved_rebuild, self.update.changed_use, self.update.keep_going, self.update.min_sync_hours,
             self.resolver.use_eix, self.resolver.fuzzy_matching, self.resolver.fuzzy_distance,
             self.resolver.auto_select_exact, self.output.quiet_build, self.output.save_session_logs,
-            self.output.timestamps, self.behavior.stop_on_failure, self.behavior.confirm_removals, self.behavior.autounmask,
+            self.output.timestamps, self.output.keep_session_logs, self.behavior.stop_on_failure, self.behavior.confirm_removals, self.behavior.autounmask,
             match self.autounmask.keywords { crate::workflow::autounmask::KeywordScope::Version => "version", crate::workflow::autounmask::KeywordScope::Package => "package" },
             self.autounmask.auto_apply, self.install.noreplace, self.install.explain_failures, self.scheduler.read_during_merge, self.binpkg.mode.name(), self.history.max_bytes
         )

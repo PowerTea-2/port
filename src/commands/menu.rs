@@ -208,15 +208,16 @@ pub(crate) fn run_dashboard(ctx: &Ctx) -> Result<i32> {
         let (rx, expected) = crate::preflight::spawn_all(&ctx.cfg, &ctx.exec, std::time::Duration::from_secs(ctx.cfg.preflight.timeout_secs), state);
         let c = ctx.cfg.clone();
         let (euid, no_tui) = (ctx.euid, ctx.no_tui);
+        let sync = sync_line(&ctx.cfg);
         Some(ui::app::Feed {
             rx,
             expected,
-            banner: Box::new(move |facts| larry_banner_for(&c, euid, no_tui, facts)),
+            banner: Box::new(move |facts| larry_banner_for(&c, euid, no_tui, facts).into_iter().chain(sync.clone()).collect()),
         })
     } else {
         None
     };
-    let banner = larry_banner(ctx, &[]);
+    let banner: Vec<String> = larry_banner(ctx, &[]).into_iter().chain(sync_line(&ctx.cfg)).collect();
     let theme = load_theme(ctx);
     let mut p = StdioPrompter;
     let mut bin = ctx.cfg.binpkg.mode;
@@ -250,7 +251,7 @@ pub(crate) fn run_text_menu(ctx: &Ctx) -> Result<i32> {
         println!();
         return Ok(0);
     }
-    for l in larry_banner(ctx, &[]) {
+    for l in larry_banner(ctx, &[]).into_iter().chain(sync_line(&ctx.cfg)) {
         println!("{l}");
     }
     let mut p = StdioPrompter;
@@ -288,6 +289,11 @@ pub(crate) fn run_text_menu(ctx: &Ctx) -> Result<i32> {
         };
         println!();
     }
+}
+
+/// "Repositories synced 3 h ago" (from emerge.log), or nothing when that is unknown.
+pub(crate) fn sync_line(cfg: &Config) -> Option<String> {
+    crate::workflow::update::sync_age(cfg).map(|a| format!("Repositories synced {}", crate::backend::emergelog::age_words(a)))
 }
 
 /// Larry's banner lines for this launch, or empty when Larry is off or has nothing true to say.

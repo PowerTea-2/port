@@ -207,6 +207,41 @@ fn install_asks_portage_for_suggestions_only_and_keeps_installed_packages() {
 }
 
 #[test]
+fn update_skips_a_fresh_sync_unless_asked() {
+    use port_cli::cli::UpdateArgs;
+    use port_cli::commands::cmd_update;
+    let d = tempfile::tempdir().unwrap();
+    let (bin, etc) = (d.path().join("bin"), d.path().join("etc"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(etc.join("portage/repos.conf")).unwrap();
+    std::fs::write(etc.join("portage/repos.conf/gentoo.conf"), "[gentoo]\nlocation = /var/db/repos/gentoo\nsync-type = rsync\n").unwrap();
+    let calls = d.path().join("calls");
+    for tool in ["emaint", "emerge"] {
+        write_script(&bin, tool, &format!("echo {tool} \"$@\" >> '{}'", calls.display()));
+    }
+    let mut ctx = mock_ctx(&bin, &etc);
+    (ctx.cfg.update.eix_update, ctx.cfg.update.depclean, ctx.cfg.update.preserved_rebuild, ctx.cfg.behavior.autounmask) = (false, false, false, false);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let synced = |hours_ago: u64| std::fs::write(&ctx.cfg.paths.emerge_log, format!("{}: === Sync completed for gentoo\n", now - hours_ago * 3600)).unwrap();
+    let run = |ctx: &Ctx, a: &UpdateArgs| {
+        let _ = std::fs::remove_file(&calls);
+        assert_eq!(cmd_update(ctx, a).unwrap(), 0);
+        std::fs::read_to_string(&calls).unwrap().contains("emaint")
+    };
+    synced(1);
+    assert!(!run(&ctx, &UpdateArgs::default()), "synced 1 h ago: skipped");
+    assert!(run(&ctx, &UpdateArgs { sync: true, ..Default::default() }), "--sync forces it");
+    synced(13);
+    assert!(run(&ctx, &UpdateArgs::default()), "13 h ago: synced");
+    synced(1);
+    ctx.cfg.update.min_sync_hours = 0;
+    assert!(run(&ctx, &UpdateArgs::default()), "0 = always");
+    ctx.cfg.update.min_sync_hours = 12;
+    std::fs::write(etc.join("portage/repos.conf/guru.conf"), "[guru]\nlocation = /var/db/repos/guru\nsync-type = git\n").unwrap();
+    assert!(run(&ctx, &UpdateArgs::default()), "guru never synced: sync");
+}
+
+#[test]
 fn autounmask_retry_resumes_at_the_failed_step_of_an_update() {
     use port_cli::commands::cmd_update;
     use port_cli::cli::UpdateArgs;

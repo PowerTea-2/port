@@ -81,6 +81,11 @@ pub fn run(cfg: &Config, exec: &Executor, euid: u32, full: bool) -> Vec<Finding>
         None if exec.which("emerge").is_none() => v.push(f(Level::Fail, "Portage", "emerge not found in PATH")),
         None => v.push(f(Level::Fail, "Portage", "sys-apps/portage is not recorded as installed")),
     }
+    match crate::workflow::update::sync_age(cfg) {
+        Some(a) if a > 7 * 86_400 => v.push(f(Level::Warn, "Sync", format!("repositories synced {}: run `sudo port sync`", crate::backend::emergelog::age_words(a)))),
+        Some(a) => v.push(f(Level::Ok, "Sync", format!("repositories synced {}", crate::backend::emergelog::age_words(a)))),
+        None => v.push(f(Level::Info, "Sync", "last sync unknown (none recorded in emerge.log, or it is not readable)")),
+    }
     if exec.which("eix").is_some() {
         match index_state(&cfg.paths.eix_cache, &cfg.paths.repos_dir) {
             IndexState::Fresh => v.push(f(Level::Ok, "eix index", "up to date")),

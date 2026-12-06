@@ -125,6 +125,11 @@
         "timestamps": {
           "default": true,
           "type": "boolean"
+        },
+        "keep_session_logs": {
+          "default": 100,
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -369,6 +374,11 @@
         "with_bdeps": {
           "default": false,
           "type": "boolean"
+        },
+        "min_sync_hours": {
+          "default": 12,
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"

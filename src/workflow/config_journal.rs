@@ -124,11 +124,18 @@ pub fn next_id(path: &Path) -> u64 {
     read_events(path).iter().map(|e| e.id).max().unwrap_or(0) + 1
 }
 
+/// At this size the journal is compacted: events of entries that are gone are dropped.
+pub const COMPACT_BYTES: u64 = 256 * 1024;
+
 /// Appends events, one `write_all` each (O_APPEND keeps small writes whole).
 pub fn append(path: &Path, events: &[Event]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= COMPACT_BYTES) {
+        compact(path)?;
+    }
+    let _l = crate::workflow::journal::Lock::acquire(path, false)?;
     let mut f = crate::runner::permissions::open_append(path)?;
     for e in events {
         let mut line = serde_json::to_string(e).map_err(std::io::Error::other)?;
@@ -136,6 +143,28 @@ pub fn append(path: &Path, events: &[Event]) -> std::io::Result<()> {
         f.write_all(line.as_bytes())?;
     }
     Ok(())
+}
+
+/// Rewrites the journal with only the events of entries still in place, plus a `seq` event holding
+/// the highest id so numbers are never reused. Exclusive lock; temp file, then rename.
+pub fn compact(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _l = crate::workflow::journal::Lock::acquire(path, true)?;
+    let events = read_events(path);
+    let live: std::collections::HashSet<u64> = fold(&events).iter().map(|e| e.id).collect();
+    let max = events.iter().map(|e| e.id).max().unwrap_or(0);
+    let ts = events.last().map_or(0, |e| e.ts);
+    let mut text = String::new();
+    for e in events.iter().filter(|e| live.contains(&e.id)).chain(std::iter::once(&Event { ts, id: max, event: "seq".into(), ..Default::default() })) {
+        text.push_str(&serde_json::to_string(e).map_err(std::io::Error::other)?);
+        text.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o644).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 pub fn render(entries: &[Entry]) -> String {
@@ -162,6 +191,22 @@ mod tests {
 
     fn added(id: u64, entry: &str, mode: Mode) -> Event {
         Event { ts: 100 + id, id, event: "added".into(), file: "/etc/portage/x".into(), entry: entry.into(), kind: "keyword".into(), cp: "a/b".into(), mode: Some(mode), ..Default::default() }
+    }
+
+    #[test]
+    fn compaction_keeps_live_entries_and_never_reuses_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let p = path_in(d.path());
+        append(&p, &[added(1, "a/b ~amd64", Mode::Persistent), added(2, "c/d ~amd64", Mode::Temporary), added(3, "e/f x", Mode::Persistent)]).unwrap();
+        append(&p, &[Event { id: 2, event: "result".into(), result: "success".into(), ..Default::default() }]).unwrap();
+        append(&p, &[Event { id: 3, event: "removed".into(), reason: "revert".into(), ..Default::default() }]).unwrap();
+        let before = load(&p);
+        compact(&p).unwrap();
+        assert_eq!(load(&p), before, "live entries unchanged");
+        assert_eq!(next_id(&p), 4, "id 3 is not handed out again");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("e/f"), "removed entry dropped: {text}");
+        assert_eq!(text.lines().count(), 4, "added 1, added 2, result 2, seq");
     }
 
     #[test]

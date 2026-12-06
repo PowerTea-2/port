@@ -19,6 +19,8 @@
 - The deprecated `ptui` alias is removed (`install.sh` removes an old symlink).
 
 ### Added
+- Sync throttle: `port update` skips a sync younger than `[update] min_sync_hours` (12); `--sync` forces it.
+  The menus and `port check` show how long ago the repositories synced.
 - `port install --binpkg` and the menu's Install/Update ask for the binary package policy.
 - Variant builds (`port variant`): flag wizard per variant, built-in comparison (time, memory, size), keep one.
 - User patches (`port patch add/list/remove`).
@@ -30,6 +32,10 @@
 - Plain menu loops until you quit; live status for quiet steps.
 
 ### Fixed
+- `actions.jsonl` rotates at 1 MiB; `config-changes.jsonl` is compacted at 256 KiB (live entries and their
+  numbers kept); only the newest `[output] keep_session_logs` (100) session logs are kept.
+- Pretend cache: in-place ebuild edits in local repositories (no `sync-type`) change the key; no caching with
+  `--getbinpkg`/`--getbinpkgonly`.
 - No panicking paths in normal use; exact benchmark timing; declining a prompt exits 4.
 
 ## 0.4.0 (2026-12-01)

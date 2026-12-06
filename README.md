@@ -56,6 +56,7 @@ Minimum Rust: 1.75.
 port                          # numbered menu (help when not on a terminal)
 portui                        # full-screen dashboard
 sudo port update              # sync -> eix-update -> @world -> depclean -> preserved-rebuild
+sudo port update --sync       # sync even if the repositories synced in the last 12 h
 port update --pretend         # no root needed; --no-clean, --with-bdeps
 sudo port emerge nvim         # eix-resolved; ambiguity -> numbered selection
 sudo port install firefox mpv # one transaction
@@ -215,6 +216,12 @@ binary, every version masked (EAPI too new → update Portage first; profile mas
 ready `package.use` line), circular dependencies, fetch failures and fetch restriction, checksum mismatches.
 
 ### Quiet sync and eix refresh
+
+`port update` skips the sync (and the eix refresh) when every repository that syncs was synced less than
+`[update] min_sync_hours` ago (default 12; Gentoo asks rsync users not to sync more than about once a day)
+and says so; `port update --sync` or `port sync` syncs anyway, `min_sync_hours = 0` always syncs. The age
+comes from emerge.log (`=== Sync completed for <repo>`), and the menus and `port check` show it
+("Repositories synced 3 h ago").
 
 During `port update` and `port sync`, the output of the sync (including postsync hooks such as eix's,
 which run `eix-update`) and of `eix-update` goes to the session log only. Afterwards port prints the

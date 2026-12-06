@@ -453,6 +453,9 @@ pub struct UpdateArgs {
     /// Also update build-time dependencies (--with-bdeps=y)
     #[arg(long)]
     pub with_bdeps: bool,
+    /// Sync even when the repositories were synced recently ([update] min_sync_hours)
+    #[arg(long)]
+    pub sync: bool,
     #[command(flatten)]
     pub bin: BinpkgArgs,
 }

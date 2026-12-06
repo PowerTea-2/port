@@ -82,6 +82,29 @@ pub fn now_secs_pub() -> u64 {
     now_secs()
 }
 
+/// Deletes all but the newest `keep` session logs in `dir`. Only port's own names
+/// (`YYYYMMDD-HHMMSS-label.log`) are touched.
+pub fn prune_session_logs(dir: &Path, keep: usize) {
+    let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let b = n.as_bytes();
+            n.ends_with(".log") && b.len() > 16 && b[..8].iter().all(u8::is_ascii_digit) && b[8] == b'-' && b[9..15].iter().all(u8::is_ascii_digit) && b[15] == b'-'
+        })
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort(); // the name starts with the date, so this is oldest first
+    for p in &logs[..logs.len() - keep] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// Raw session log. Captures every byte the child printed, uncut.
 pub struct SessionLog {
     file: File,
@@ -141,6 +164,18 @@ pub fn read_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_keeps_the_newest_logs_and_only_touches_ours() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["20261201-100000-update.log", "20261202-100000-sync.log", "20261203-100000-emerge.log", "notes.log", "20261201-x.log"] {
+            std::fs::write(d.path().join(n), "x").unwrap();
+        }
+        prune_session_logs(d.path(), 2);
+        let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["20261201-x.log", "20261202-100000-sync.log", "20261203-100000-emerge.log", "notes.log"]);
+    }
 
     #[test]
     fn epoch_conversion() {

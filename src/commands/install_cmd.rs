@@ -40,7 +40,21 @@ pub(crate) fn resolve_in(ctx: &Ctx, installed: &[vdb::InstalledPkg], queries: &[
 }
 
 pub fn cmd_update(ctx: &Ctx, a: &UpdateArgs) -> Result<i32> {
-    let opts = update::UpdateOptions { pretend: a.pretend, no_clean: a.no_clean, with_bdeps: a.with_bdeps, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode) };
+    let fresh = if a.pretend || a.sync || !ctx.cfg.update.sync { None } else { update::sync_is_fresh(&ctx.cfg) };
+    if let Some(age) = fresh {
+        println!(
+            "Repositories synced {} (less than {} h): skipping the sync. `port update --sync` syncs anyway.",
+            crate::backend::emergelog::age_words(age),
+            ctx.cfg.update.min_sync_hours
+        );
+    }
+    let opts = update::UpdateOptions {
+        pretend: a.pretend,
+        no_clean: a.no_clean,
+        with_bdeps: a.with_bdeps,
+        binpkg: a.bin.resolve(ctx.cfg.binpkg.mode),
+        skip_sync: fresh.is_some(),
+    };
     let tools = update_tools(ctx);
     let smart = !a.pretend && ctx.cfg.behavior.autounmask;
     let build = || {

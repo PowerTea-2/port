@@ -24,6 +24,7 @@ depclean = true
 preserved_rebuild = true
 changed_use = false           # --changed-use instead of --newuse (fewer rebuilds)
 keep_going = false            # --keep-going: continue past a failing package
+min_sync_hours = 12           # update skips the sync if every repo synced more recently (0 = always; --sync forces)
 # backtrack = 30              # --backtrack=N (Portage default 10)
 
 [resolver]                    # allowed under sudo
@@ -36,6 +37,7 @@ auto_select_exact = true
 quiet_build = true
 save_session_logs = true      # session logs: /var/log/port/ as root, $XDG_STATE_HOME/port/sessions otherwise
 timestamps = true
+keep_session_logs = 100       # newest session logs kept; older ones are deleted (0 = keep all)
 
 [behavior]                    # allowed under sudo
 stop_on_failure = true

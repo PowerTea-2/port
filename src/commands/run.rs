@@ -20,7 +20,12 @@ pub struct RealRunner<'a> {
 impl<'a> RealRunner<'a> {
     pub fn new(ctx: &'a Ctx, label: &str) -> Self {
         let log = if ctx.cfg.output.save_session_logs {
-            SessionLog::create(&default_session_dir(), label, ctx.cfg.output.timestamps).ok()
+            let dir = default_session_dir();
+            if ctx.cfg.output.keep_session_logs > 0 {
+                // room for the log about to be created
+                crate::runner::logging::prune_session_logs(&dir, ctx.cfg.output.keep_session_logs - 1);
+            }
+            SessionLog::create(&dir, label, ctx.cfg.output.timestamps).ok()
         } else {
             None
         };

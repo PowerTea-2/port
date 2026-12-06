@@ -6,4 +6,5 @@ pub mod emerge;
 pub mod emergelog;
 pub mod optional;
 pub mod portageq;
+pub mod repos;
 pub mod vdb;

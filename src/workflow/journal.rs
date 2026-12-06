@@ -58,7 +58,7 @@ pub fn path_in(state_dir: &Path) -> PathBuf {
     state_dir.join("history.jsonl")
 }
 
-fn rotated(path: &Path) -> PathBuf {
+pub fn rotated(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".1");
     PathBuf::from(s)
@@ -77,10 +77,10 @@ pub fn legacy_path_in(state_dir: &Path) -> PathBuf {
 
 /// flock on a separate lock file. Appends hold it shared; scans and rotation hold it
 /// exclusive (O_APPEND makes a small single write atomic, read-modify-rotate is not).
-struct Lock(std::fs::File);
+pub(crate) struct Lock(std::fs::File);
 
 impl Lock {
-    fn acquire(path: &Path, exclusive: bool) -> std::io::Result<Lock> {
+    pub(crate) fn acquire(path: &Path, exclusive: bool) -> std::io::Result<Lock> {
         use std::os::unix::io::AsRawFd;
         let f = crate::runner::permissions::open_append(&lock_path(path))?;
         let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
@@ -106,11 +106,17 @@ pub fn append(path: &Path, r: &Record) -> std::io::Result<()> {
 }
 
 pub fn append_with_limit(path: &Path, r: &Record, max_bytes: u64) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(r).map_err(|e| std::io::Error::other(e.to_string()))?;
+    line.push('\n');
+    append_line_rotating(path, &line, max_bytes)
+}
+
+/// Appends `line` (one `write_all`, shared lock); first moves the file to `<path>.1` when it has
+/// reached `max_bytes`. Shared by history.jsonl and actions.jsonl.
+pub fn append_line_rotating(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let mut line = serde_json::to_string(r).map_err(|e| std::io::Error::other(e.to_string()))?;
-    line.push('\n');
     if std::fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
         rotate_if_needed(path, max_bytes)?;
     }

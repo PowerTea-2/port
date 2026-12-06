@@ -93,9 +93,56 @@ pub fn durations(log: &Path, state_dir: &Path) -> BTreeMap<String, Vec<u64>> {
     d.by_name
 }
 
+/// Last `=== Sync completed for <repo>` time per repository, from the final 2 MiB of the log
+/// (Portage writes one line per repository and sync).
+pub fn last_syncs(log: &Path) -> BTreeMap<String, u64> {
+    let len = std::fs::metadata(log).map_or(0, |m| m.len());
+    let (text, _) = read_since(log, len.saturating_sub(2 << 20)).unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for l in text.lines() {
+        let Some((ts, rest)) = l.split_once(':') else { continue };
+        let (Ok(ts), Some(repo)) = (ts.trim().parse::<u64>(), rest.trim().strip_prefix("=== Sync completed for ")) else { continue };
+        out.insert(repo.trim().to_string(), ts);
+    }
+    out
+}
+
+/// Seconds since the least recently synced repository was synced; None when any synced
+/// repository has no record (never synced through Portage, or the log is unreadable).
+/// `repos`: names of the repositories that sync (local ones have nothing to sync).
+pub fn sync_age(log: &Path, repos: &[String], now: u64) -> Option<u64> {
+    let last = last_syncs(log);
+    let oldest = repos.iter().map(|r| last.get(r).copied()).collect::<Option<Vec<u64>>>()?.into_iter().min()?;
+    Some(now.saturating_sub(oldest))
+}
+
+/// "3 h ago", "2 days ago", ...
+pub fn age_words(secs: u64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min ago", (s / 60).max(1)),
+        s if s < 2 * 86400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_age_is_the_oldest_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("emerge.log");
+        std::fs::write(&log, "1000:  *** emerge --sync\n1100: === Sync completed for gentoo\n1200: === Sync completed for guru\n5000: === Sync completed for gentoo\ngarbage\n").unwrap();
+        assert_eq!(last_syncs(&log).get("gentoo"), Some(&5000));
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(sync_age(&log, &r(&["gentoo", "guru"]), 9000), Some(7800), "guru is the oldest");
+        assert_eq!(sync_age(&log, &r(&["gentoo"]), 9000), Some(4000));
+        assert_eq!(sync_age(&log, &r(&["gentoo", "steam-overlay"]), 9000), None, "a repository never synced");
+        assert_eq!(sync_age(&d.path().join("none"), &r(&["gentoo"]), 9000), None);
+        assert_eq!(sync_age(&log, &[], 9000), None);
+        assert_eq!((age_words(30), age_words(3 * 3600), age_words(5 * 86400)), ("1 min ago".into(), "3 h ago".into(), "5 days ago".into()));
+    }
     use std::io::Write;
 
     #[test]

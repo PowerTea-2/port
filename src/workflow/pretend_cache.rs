@@ -5,6 +5,7 @@
 //! - the world file and world_sets (what is wanted);
 //! - the installed-package database (what is there);
 //! - every repository (sync stamps, metadata cache, profiles, git state) and repos.conf;
+//! - every ebuild of local repositories (no `sync-type`: edited in place, never synced);
 //! - the whole configuration tree under /etc/portage (make.conf, package.*, profile link);
 //! - the binary package index (for --usepkg / --getbinpkg).
 //!
@@ -66,6 +67,9 @@ pub fn key(cfg: &Config, args: &[String], env: &dyn Fn(&str) -> Option<String>) 
             mtime_ns(&r.join(sub)).hash(&mut h);
         }
     }
+    for r in crate::backend::repos::local_locations(Path::new(crate::backend::repos::DEFAULTS), &cfg.paths.etc_dir.join("portage")) {
+        hash_tree(&mut h, &r, 3); // category / package / ebuild
+    }
     hash_tree(&mut h, &cfg.paths.etc_dir.join("portage"), 4);
     mtime_ns(&cfg.paths.pkgdir.join("Packages")).hash(&mut h);
     format!("{:016x}", h.finish())
@@ -121,8 +125,10 @@ pub fn store(state_dir: &Path, key: &str, s: &Stored) {
 }
 
 /// True for a step whose result may be reused: emerge with --pretend (read-only), nothing else.
+/// Not with --getbinpkg/--getbinpkgonly (-g/-G): a remote binhost index can change at any time.
 pub fn cacheable(program: &str, args: &[String]) -> bool {
-    program == "emerge" && args.iter().any(|a| a == "--pretend") && crate::scheduler::classify(program, args) == crate::scheduler::Class::Snapshot
+    let remote = args.iter().any(|a| a.starts_with("--getbinpkg") || (a.starts_with('-') && !a.starts_with("--") && a.contains(['g', 'G'])));
+    program == "emerge" && !remote && args.iter().any(|a| a == "--pretend") && crate::scheduler::classify(program, args) == crate::scheduler::Class::Snapshot
 }
 
 #[cfg(test)]
@@ -190,5 +196,29 @@ mod tests {
         assert!(std::fs::read_dir(dir(d.path())).unwrap().count() <= KEEP);
         assert!(cacheable("emerge", &["--pretend".into(), "@world".into()]));
         assert!(!cacheable("emerge", &["--ask".into(), "@world".into()]));
+        for remote in ["--getbinpkg", "--getbinpkgonly", "-g", "-uDNg", "-G", "--getbinpkg=y"] {
+            assert!(!cacheable("emerge", &["--pretend".into(), remote.into(), "@world".into()]), "{remote}");
+        }
+        assert!(cacheable("emerge", &["--pretend".into(), "--usepkg".into(), "-uDN".into(), "@world".into()]), "local binpkgs are keyed");
+    }
+
+    #[test]
+    fn local_overlay_ebuild_edits_change_the_key() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let local = d.path().join("local");
+        std::fs::create_dir_all(local.join("app-misc/hello")).unwrap();
+        std::fs::write(local.join("app-misc/hello/hello-1.ebuild"), "EAPI=8\n").unwrap();
+        std::fs::create_dir_all(d.path().join("etc/portage/repos.conf")).unwrap();
+        std::fs::write(
+            d.path().join("etc/portage/repos.conf/x.conf"),
+            format!("[local]\nlocation = {}\n\n[guru]\nlocation = /var/db/repos/guru\nsync-type = git\n", local.display()),
+        )
+        .unwrap();
+        let args: Vec<String> = vec!["--pretend".into(), "@world".into()];
+        let k = key(&c, &args, &|_| None);
+        tick();
+        std::fs::write(local.join("app-misc/hello/hello-1.ebuild"), "EAPI=8\nIUSE=x\n").unwrap();
+        assert_ne!(key(&c, &args, &|_| None), k, "an in-place ebuild edit is seen");
     }
 }

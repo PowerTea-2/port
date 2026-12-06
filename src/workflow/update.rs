@@ -14,6 +14,22 @@ pub struct UpdateOptions {
     pub no_clean: bool,
     pub with_bdeps: bool,
     pub binpkg: BinpkgMode,
+    /// The repositories are fresh (see `sync_is_fresh`): no sync and eix refresh this time.
+    pub skip_sync: bool,
+}
+
+/// Seconds since the least recently synced repository (of those `emaint sync --auto` syncs) was
+/// synced, from emerge.log. None when unknown.
+pub fn sync_age(cfg: &Config) -> Option<u64> {
+    use crate::backend::repos;
+    let names = repos::synced_names(std::path::Path::new(repos::DEFAULTS), &cfg.paths.etc_dir.join("portage"));
+    crate::backend::emergelog::sync_age(&cfg.paths.emerge_log, &names, crate::runner::logging::now_secs_pub())
+}
+
+/// The sync age when it is below `[update] min_sync_hours` (the sync can be skipped).
+pub fn sync_is_fresh(cfg: &Config) -> Option<u64> {
+    let limit = u64::from(cfg.update.min_sync_hours) * 3600;
+    sync_age(cfg).filter(|age| limit > 0 && *age < limit)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,7 +56,7 @@ pub fn build(cfg: &Config, opts: &UpdateOptions, tools: &Tools) -> Workflow {
         .note(&format!("Binary packages: {}", opts.binpkg.describe())));
         return wf;
     }
-    let sync_enabled = cfg.update.sync;
+    let sync_enabled = cfg.update.sync && !opts.skip_sync;
     if sync_enabled {
         let (prog, args) = emaint::sync_command(tools.emaint);
         // Sync output (and any postsync hook output, e.g. eix-update) goes to the session log;
