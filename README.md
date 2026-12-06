@@ -40,13 +40,13 @@ The overlay ebuild is `packaging/overlay/app-admin/port/port-0.5.0.ebuild` with 
 fetches the `v0.5.0` tag from GitHub; `contrib/update-crates.sh` refreshes its `CRATES` from `Cargo.lock`
 (a test fails when they differ). Optional tools are listed by `optfeature` after install.
 
-Measured (clean release build, 4 cores): `port` only: 53.5 s, 64 crates, 2.97 MB; full: 60.5 s, 97 crates,
-`port` 3.23 MB + `portui` 3.28 MB.
+Measured (release build, 0.5.0): `port` 4.0 MB + `portui` 4.1 MB; startup (`port --version`) 1.8 ms,
+the same as 0.4.0 with its older libraries.
 
 Release profile: `opt-level=3`, fat LTO, 1 codegen unit, stripped, `panic=abort` (a panic ends the
 program at once; the panic hook still restores the terminal, and background checks report failures as
 "unavailable" instead of panicking).
-Minimum Rust: 1.75.
+Minimum Rust: 1.88 (ratatui 0.30; Gentoo stable ships newer).
 
 ## Everyday use
 
@@ -710,5 +710,5 @@ slot conflicts, USE changes, REQUIRED_USE, package.mask unmasks, failed build lo
   `docs/perf-runs/`.
 - `docs/review-2026-12.md`: the polish review (findings, decisions, status).
 - `tests/fixtures/real/`: real Portage/eix output and its golden summaries.
-- `.github/workflows/ci.yml`: clippy with `-D warnings` and tests for both feature sets, the Rust 1.75
+- `.github/workflows/ci.yml`: clippy with `-D warnings` and tests for both feature sets, the Rust 1.88
   check, `cargo audit`.

@@ -13,6 +13,8 @@
 - Package arguments validated everywhere; patch paths contained; patches read with your own rights.
 
 ### Packaging
+- Minimum Rust raised to 1.88: ratatui 0.30, crossterm 0.29, portable-pty 0.9, clap 4.6. This drops the
+  unmaintained/unsound `paste`, `serial`, `pin-utils` and old `lru` that `cargo audit` warned about.
 - Ebuild renamed to `port-0.5.0.ebuild`; fetches the `v0.5.0` tag from GitHub; `CRATES` regenerated
   (`contrib/update-crates.sh`) and checked by a test; `optfeature` hints for eix, gentoolkit,
   cpuid2cpuflags and emlop.

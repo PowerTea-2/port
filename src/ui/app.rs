@@ -157,7 +157,7 @@ impl Dash {
 /// Draws the current screen and returns where each clickable row was placed this frame.
 pub fn draw(f: &mut Frame, theme: &Theme, d: &Dash) -> Hit {
     let mut hit = Hit::default();
-    let area = f.size();
+    let area = f.area();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

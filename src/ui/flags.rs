@@ -51,8 +51,8 @@ pub fn run_wizard(theme: &Theme, tc: &Toolchain, target_label: &str) -> Result<O
                     Style::default().fg(theme.highlight).add_modifier(Modifier::BOLD),
                 ))
                 .style(Style::default().bg(theme.base).fg(theme.text));
-            let inner = block.inner(f.size());
-            f.render_widget(block, f.size());
+            let inner = block.inner(f.area());
+            f.render_widget(block, f.area());
             let parts = Layout::default()
                 .direction(Direction::Vertical)
                 .margin(1)

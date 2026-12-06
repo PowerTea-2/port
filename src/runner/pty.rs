@@ -42,7 +42,7 @@ impl PtySession {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        if std::env::var_os("TERM").map_or(true, |t| t.is_empty() || t == "dumb") {
+        if std::env::var_os("TERM").is_none_or(|t| t.is_empty() || t == "dumb") {
             cmd.env("TERM", "xterm-256color");
         }
         if let Ok(cwd) = std::env::current_dir() {

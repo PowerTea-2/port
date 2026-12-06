@@ -21,7 +21,7 @@ fn render(d: &Dash) -> (String, Hit) {
     let mut hit = Hit::default();
     t.draw(|f| hit = draw(f, &Theme::by_name("mono"), d)).unwrap();
     let buf = t.backend().buffer().clone();
-    let text: String = (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf.get(x, y).symbol()).collect::<String>() + "\n").collect();
+    let text: String = (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
     (text, hit)
 }
 

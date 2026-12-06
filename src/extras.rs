@@ -37,7 +37,7 @@ pub fn parse_stats(log: &str) -> Stats {
                 if let Some(start) = open.remove(&p) {
                     let d = ts.saturating_sub(start);
                     s.total_secs += d;
-                    if s.longest.as_ref().map_or(true, |(_, m)| d > *m) {
+                    if s.longest.as_ref().is_none_or(|(_, m)| d > *m) {
                         s.longest = Some((p, d));
                     }
                 }
@@ -215,7 +215,7 @@ fn newest_build_log(tmpdir: &std::path::Path) -> Option<std::path::PathBuf> {
         for pkg in std::fs::read_dir(cat.path()).into_iter().flatten().flatten() {
             let p = pkg.path().join("temp/build.log");
             if let Ok(m) = std::fs::metadata(&p).and_then(|m| m.modified()) {
-                if best.as_ref().map_or(true, |(t, _)| m > *t) {
+                if best.as_ref().is_none_or(|(t, _)| m > *t) {
                     best = Some((m, p));
                 }
             }

@@ -164,8 +164,8 @@ pub fn matching_instances(installed: &[InstalledPkg], q: &Query) -> Vec<Target> 
     installed
         .iter()
         .filter(|p| p.atom() == q.cat_pn)
-        .filter(|p| q.version.as_ref().map_or(true, |v| &p.version == v))
-        .filter(|p| q.slot.as_ref().map_or(true, |s| &p.slot == s))
+        .filter(|p| q.version.as_ref().is_none_or(|v| &p.version == v))
+        .filter(|p| q.slot.as_ref().is_none_or(|s| &p.slot == s))
         .map(Target::from_installed)
         .collect()
 }

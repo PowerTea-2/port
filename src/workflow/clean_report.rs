@@ -104,7 +104,7 @@ pub fn stale_tmp_dirs(tmp: &Path, emerge_running: bool) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for cat in children(tmp) {
-        if cat.file_name().map_or(true, |n| n == "portage" || n.to_string_lossy().starts_with('.')) || !cat.is_dir() {
+        if cat.file_name().is_none_or(|n| n == "portage" || n.to_string_lossy().starts_with('.')) || !cat.is_dir() {
             continue;
         }
         out.extend(children(&cat).into_iter().filter(|p| p.is_dir()));

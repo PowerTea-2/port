@@ -5,7 +5,7 @@ edition = "2021"
 description = "Native frontend and workflow orchestrator for Gentoo's Portage"
 license = "MIT"
 readme = "README.md"
-rust-version = "1.75"
+rust-version = "1.88"
 
 [lib]
 name = "port_cli"
@@ -31,16 +31,16 @@ tui = ["dep:ratatui", "dep:crossterm"]
 test-shims = []
 
 [dependencies]
-clap = { version = "~4.4", features = ["derive"] }
-ratatui = { version = "0.26", default-features = false, features = ["crossterm"], optional = true }
-crossterm = { version = "0.27", optional = true }
-portable-pty = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
+crossterm = { version = "0.29", optional = true }
+portable-pty = "0.9"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 serde_json = "1"
 shell-words = "1"
-clap_complete = "~4.4"
-clap_mangen = "~0.2.20"
+clap_complete = "4.5"
+clap_mangen = "0.2"
 anyhow = "1"
 thiserror = "1"
 tracing = "0.1"

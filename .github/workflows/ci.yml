@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.75
+      - uses: dtolnay/rust-toolchain@1.88
       - name: build with the minimum supported Rust (Cargo.toml rust-version)
         run: |
           cargo check --all-targets --features test-shims

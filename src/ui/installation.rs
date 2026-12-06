@@ -304,7 +304,7 @@ fn spinner(on: bool, since: Instant) -> &'static str {
 }
 
 fn draw(f: &mut Frame, s: &Screen, th: &Theme) {
-    let area = f.size();
+    let area = f.area();
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(1)])
@@ -687,7 +687,7 @@ pub fn run_progress(
         loop {
             let lines: Vec<String> = if show_log { cache.clone() } else { Vec::new() };
             tui.terminal.draw(|f| {
-                let area = f.size();
+                let area = f.area();
                 let block = Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)

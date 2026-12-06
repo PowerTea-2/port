@@ -312,8 +312,8 @@ fn memory_bound(r: &RunRecord) -> bool {
 
 fn cpu_underused(r: &RunRecord) -> bool {
     let load_low = r.peaks.max_load1.is_some_and(|l| r.cpus > 0 && l < 0.7 * r.cpus as f64);
-    let psi_cpu_low = r.peaks.max_psi_cpu.map_or(true, |p| p < 5.0);
-    load_low && psi_cpu_low && !memory_bound(r) && r.peaks.max_psi_io.map_or(true, |p| p < 5.0)
+    let psi_cpu_low = r.peaks.max_psi_cpu.is_none_or(|p| p < 5.0);
+    load_low && psi_cpu_low && !memory_bound(r) && r.peaks.max_psi_io.is_none_or(|p| p < 5.0)
 }
 
 pub fn advise(runs: &[RunRecord], profile: Profile) -> Advice {

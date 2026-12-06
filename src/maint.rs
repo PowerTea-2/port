@@ -248,7 +248,7 @@ pub fn cmd_overlay_list(ctx: &Ctx, available: bool, query: Option<&str>) -> Resu
             return Err(PortError::Precondition("`eselect repository list` failed: install app-eselect/eselect-repository".into()).into());
         }
         let q = query.map(str::to_lowercase);
-        for l in r.stdout.lines().filter(|l| q.as_deref().map_or(true, |q| l.to_lowercase().contains(q))) {
+        for l in r.stdout.lines().filter(|l| q.as_deref().is_none_or(|q| l.to_lowercase().contains(q))) {
             println!("{l}");
         }
         println!("\nEnable one with:  sudo port overlay enable <name>");
@@ -608,7 +608,7 @@ pub fn cmd_cpuflags(ctx: &Ctx) -> Result<i32> {
         return Err(PortError::Parse(format!("unexpected cpuid2cpuflags output: {}", r.stdout.trim())).into());
     };
     let current: Option<Vec<String>> = crate::backend::portageq::envvars(&ctx.exec, &[name.as_str()]).ok().and_then(|m| m.get(&name).map(|v| v.split_whitespace().map(String::from).collect()));
-    let add: Vec<&String> = flags.iter().filter(|f| current.as_ref().map_or(true, |c| !c.contains(f))).collect();
+    let add: Vec<&String> = flags.iter().filter(|f| current.as_ref().is_none_or(|c| !c.contains(f))).collect();
     let drop: Vec<&String> = current.iter().flatten().filter(|f| !flags.contains(f)).collect();
     if crate::jsonout::on() {
         crate::jsonout::emit(&serde_json::json!({ "variable": name, "suggested": flags, "current": current, "missing": add, "extra": drop }));
