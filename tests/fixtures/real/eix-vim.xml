@@ -1,5 +1,5 @@
 # portage: Portage 3.0.83 (python 3.14.10-final-0, default/linux/amd64/23.0/desktop/plasma, gcc-16, glibc-2.43-r4, 7.3.5-p1-gentoo-dist-bin x86_64)
-# captured: 2026-12-01T14:37Z
+# captured: 2026-12-07T00:31Z
 # scenario: eix --xml vim
 # command: eix --xml vim
 <?xml version="1.0" encoding="UTF-8"?>
@@ -232,12 +232,23 @@
 				<bdepend>lua_single_target_luajit? ( dev-lang/luajit:= ) lua_single_target_lua5-1? ( dev-lang/lua:5.1 ) &gt;=dev-util/gperf-3.1 &gt;=sys-devel/gettext-0.20.1 virtual/libiconv virtual/libintl virtual/pkgconfig test? ( lua_single_target_luajit? ( dev-lua/busted[lua_targets_luajit(-)] ) lua_single_target_lua5-1? ( dev-lua/busted[lua_targets_lua5-1(-)] ) ) app-alternatives/ninja &gt;=dev-build/cmake-3.28.5</bdepend>
 				<idepend>dev-util/desktop-file-utils x11-misc/shared-mime-info</idepend>
 			</version>
-			<version id="0.12.6" EAPI="8" srcURI="https://github.com/neovim/neovim/archive/v0.12.6.tar.gz -&gt; neovim-0.12.6.tar.gz" installed="1" installDate="1795093331" installEAPI="8">
+			<version id="0.12.6" EAPI="8" srcURI="https://github.com/neovim/neovim/archive/v0.12.6.tar.gz -&gt; neovim-0.12.6.tar.gz" installed="1" installDate="1796305068" installEAPI="8">
 				<iuse>lua_single_target_lua5-1 lua_single_target_luajit test</iuse>
 				<iuse default="1">nvimpager</iuse>
 				<required_use>^^ ( lua_single_target_luajit lua_single_target_lua5-1 ) test? ( lua_single_target_luajit )</required_use>
 				<use enabled="0">lua_single_target_lua5-1 test</use>
 				<use enabled="1">lua_single_target_luajit nvimpager</use>
+				<restrict flag="test"/>
+				<depend>lua_single_target_luajit? ( dev-lang/luajit:= ) lua_single_target_lua5-1? ( dev-lang/lua:5.1 ) &gt;=dev-lua/luv-1.52.1[lua_single_target_luajit(-)?,lua_single_target_lua5-1(-)?] lua_single_target_luajit? ( dev-lua/lpeg[lua_targets_luajit(-)] dev-lua/mpack[lua_targets_luajit(-)] ) lua_single_target_lua5-1? ( dev-lua/lpeg[lua_targets_lua5-1(-)] dev-lua/mpack[lua_targets_lua5-1(-)] ) lua_single_target_lua5-1? ( dev-lua/LuaBitOp[lua_targets_lua5-1(-)] ) &gt;=dev-libs/libutf8proc-2.11.3:=[-cjk] &gt;=dev-libs/libuv-1.50.0:= &gt;=dev-libs/libvterm-0.3.3 &gt;=dev-libs/msgpack-3.0.0:= =dev-libs/tree-sitter-0.26*:= =dev-libs/tree-sitter-c-0.24* =dev-libs/tree-sitter-lua-0.5* =dev-libs/tree-sitter-markdown-0.5* =dev-libs/tree-sitter-query-0.8.0* =dev-libs/tree-sitter-vim-0.8* =dev-libs/tree-sitter-vimdoc-4* &gt;=dev-libs/unibilium-2.1.2:0=</depend>
+				<rdepend>lua_single_target_luajit? ( dev-lang/luajit:= ) lua_single_target_lua5-1? ( dev-lang/lua:5.1 ) &gt;=dev-lua/luv-1.52.1[lua_single_target_luajit(-)?,lua_single_target_lua5-1(-)?] lua_single_target_luajit? ( dev-lua/lpeg[lua_targets_luajit(-)] dev-lua/mpack[lua_targets_luajit(-)] ) lua_single_target_lua5-1? ( dev-lua/lpeg[lua_targets_lua5-1(-)] dev-lua/mpack[lua_targets_lua5-1(-)] ) lua_single_target_lua5-1? ( dev-lua/LuaBitOp[lua_targets_lua5-1(-)] ) &gt;=dev-libs/libutf8proc-2.11.3:=[-cjk] &gt;=dev-libs/libuv-1.50.0:= &gt;=dev-libs/libvterm-0.3.3 &gt;=dev-libs/msgpack-3.0.0:= =dev-libs/tree-sitter-0.26*:= =dev-libs/tree-sitter-c-0.24* =dev-libs/tree-sitter-lua-0.5* =dev-libs/tree-sitter-markdown-0.5* =dev-libs/tree-sitter-query-0.8.0* =dev-libs/tree-sitter-vim-0.8* =dev-libs/tree-sitter-vimdoc-4* &gt;=dev-libs/unibilium-2.1.2:0= app-eselect/eselect-vi</rdepend>
+				<bdepend>lua_single_target_luajit? ( dev-lang/luajit:= ) lua_single_target_lua5-1? ( dev-lang/lua:5.1 ) &gt;=dev-util/gperf-3.1 &gt;=sys-devel/gettext-0.20.1 virtual/libiconv virtual/libintl virtual/pkgconfig test? ( lua_single_target_luajit? ( dev-lua/busted[lua_targets_luajit(-)] ) lua_single_target_lua5-1? ( dev-lua/busted[lua_targets_lua5-1(-)] ) ) app-alternatives/ninja &gt;=dev-build/cmake-3.28.5</bdepend>
+				<idepend>dev-util/desktop-file-utils x11-misc/shared-mime-info</idepend>
+			</version>
+			<version id="0.12.7" EAPI="8" srcURI="https://github.com/neovim/neovim/archive/v0.12.7.tar.gz -&gt; neovim-0.12.7.tar.gz">
+				<mask type="keyword"/>
+				<iuse>lua_single_target_lua5-1 lua_single_target_luajit test</iuse>
+				<iuse default="1">nvimpager</iuse>
+				<required_use>^^ ( lua_single_target_luajit lua_single_target_lua5-1 ) test? ( lua_single_target_luajit )</required_use>
 				<restrict flag="test"/>
 				<depend>lua_single_target_luajit? ( dev-lang/luajit:= ) lua_single_target_lua5-1? ( dev-lang/lua:5.1 ) &gt;=dev-lua/luv-1.52.1[lua_single_target_luajit(-)?,lua_single_target_lua5-1(-)?] lua_single_target_luajit? ( dev-lua/lpeg[lua_targets_luajit(-)] dev-lua/mpack[lua_targets_luajit(-)] ) lua_single_target_lua5-1? ( dev-lua/lpeg[lua_targets_lua5-1(-)] dev-lua/mpack[lua_targets_lua5-1(-)] ) lua_single_target_lua5-1? ( dev-lua/LuaBitOp[lua_targets_lua5-1(-)] ) &gt;=dev-libs/libutf8proc-2.11.3:=[-cjk] &gt;=dev-libs/libuv-1.50.0:= &gt;=dev-libs/libvterm-0.3.3 &gt;=dev-libs/msgpack-3.0.0:= =dev-libs/tree-sitter-0.26*:= =dev-libs/tree-sitter-c-0.24* =dev-libs/tree-sitter-lua-0.5* =dev-libs/tree-sitter-markdown-0.5* =dev-libs/tree-sitter-query-0.8.0* =dev-libs/tree-sitter-vim-0.8* =dev-libs/tree-sitter-vimdoc-4* &gt;=dev-libs/unibilium-2.1.2:0=</depend>
 				<rdepend>lua_single_target_luajit? ( dev-lang/luajit:= ) lua_single_target_lua5-1? ( dev-lang/lua:5.1 ) &gt;=dev-lua/luv-1.52.1[lua_single_target_luajit(-)?,lua_single_target_lua5-1(-)?] lua_single_target_luajit? ( dev-lua/lpeg[lua_targets_luajit(-)] dev-lua/mpack[lua_targets_luajit(-)] ) lua_single_target_lua5-1? ( dev-lua/lpeg[lua_targets_lua5-1(-)] dev-lua/mpack[lua_targets_lua5-1(-)] ) lua_single_target_lua5-1? ( dev-lua/LuaBitOp[lua_targets_lua5-1(-)] ) &gt;=dev-libs/libutf8proc-2.11.3:=[-cjk] &gt;=dev-libs/libuv-1.50.0:= &gt;=dev-libs/libvterm-0.3.3 &gt;=dev-libs/msgpack-3.0.0:= =dev-libs/tree-sitter-0.26*:= =dev-libs/tree-sitter-c-0.24* =dev-libs/tree-sitter-lua-0.5* =dev-libs/tree-sitter-markdown-0.5* =dev-libs/tree-sitter-query-0.8.0* =dev-libs/tree-sitter-vim-0.8* =dev-libs/tree-sitter-vimdoc-4* &gt;=dev-libs/unibilium-2.1.2:0= app-eselect/eselect-vi</rdepend>
@@ -595,7 +606,12 @@
 			<description>Kotlin plugin for Vim</description>
 			<homepage>https://github.com/udalov/kotlin-vim</homepage>
 			<licenses>Apache-2.0</licenses>
-			<version id="20220627" EAPI="7" repository="guru" srcURI="https://github.com/udalov/kotlin-vim/archive/1261f851e5fb2192b3a5e1691650597c71dfce2f.tar.gz -&gt; kotlin-vim-20220627.tar.gz">
+			<version id="20220627" EAPI="8" repository="guru" srcURI="https://github.com/udalov/kotlin-vim/archive/1261f851e5fb2192b3a5e1691650597c71dfce2f.tar.gz -&gt; kotlin-vim-20220627.tar.gz">
+				<mask type="keyword"/>
+				<depend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</depend>
+				<rdepend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</rdepend>
+			</version>
+			<version id="20221230" EAPI="8" repository="guru" srcURI="https://github.com/udalov/kotlin-vim/archive/53fe045906df8eeb07cb77b078fc93acda6c90b8.tar.gz -&gt; kotlin-vim-20221230.tar.gz">
 				<mask type="keyword"/>
 				<depend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</depend>
 				<rdepend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</rdepend>
@@ -776,12 +792,17 @@
 			<description>vim plugin: Vim configuration files for Nix</description>
 			<homepage>https://github.com/LnL7/vim-nix</homepage>
 			<licenses>MIT</licenses>
-			<version id="9999" EAPI="7" repository="guru">
+			<version id="9999" EAPI="8" repository="guru">
 				<mask type="missing_keyword"/>
 				<properties flag="live"/>
 				<depend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</depend>
 				<rdepend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</rdepend>
 				<bdepend>&gt;=dev-vcs/git-1.8.2.1[curl]</bdepend>
+			</version>
+			<version id="20250201" EAPI="8" repository="guru" srcURI="https://github.com/LnL7/vim-nix/archive/7235c7ce2cea530cb6b59bc3e46d4bfe917d15c8.tar.gz -&gt; vim-nix-20250201.tar.gz">
+				<mask type="keyword"/>
+				<depend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</depend>
+				<rdepend>|| ( &gt;=app-editors/vim-7.3 &gt;=app-editors/gvim-7.3 )</rdepend>
 			</version>
 		</package>
 		<package name="vim-r">
@@ -1066,7 +1087,7 @@
 				<rdepend>python? ( python_targets_python3_12? ( dev-lang/python:3.12 ) python_targets_python3_13? ( dev-lang/python:3.13 ) python_targets_python3_14? ( dev-lang/python:3.14 ) python_targets_python3_15? ( dev-lang/python:3.15 ) &gt;=dev-python/tree-sitter-0.21.0[python_targets_python3_12(-)?,python_targets_python3_13(-)?,python_targets_python3_14(-)?,python_targets_python3_15(-)?] )</rdepend>
 				<bdepend>test? ( dev-util/tree-sitter-cli ) python? ( python_targets_python3_12? ( dev-lang/python:3.12 ) python_targets_python3_13? ( dev-lang/python:3.13 ) python_targets_python3_14? ( dev-lang/python:3.14 ) python_targets_python3_15? ( dev-lang/python:3.15 ) &gt;=dev-python/gpep517-16[python_targets_python3_12(-)?,python_targets_python3_13(-)?,python_targets_python3_14(-)?,python_targets_python3_15(-)?] dev-python/setuptools[python_targets_python3_12(-)?,python_targets_python3_13(-)?,python_targets_python3_14(-)?,python_targets_python3_15(-)?] dev-python/wheel[python_targets_python3_12(-)?,python_targets_python3_13(-)?,python_targets_python3_14(-)?,python_targets_python3_15(-)?] )</bdepend>
 			</version>
-			<version id="0.8.1" EAPI="8" srcURI="https://github.com/tree-sitter-grammars/tree-sitter-vim/archive/v0.8.1.tar.gz -&gt; tree-sitter-vim-0.8.1.tar.gz" installed="1" installDate="1794651261" installEAPI="8">
+			<version id="0.8.1" EAPI="8" srcURI="https://github.com/tree-sitter-grammars/tree-sitter-vim/archive/v0.8.1.tar.gz -&gt; tree-sitter-vim-0.8.1.tar.gz" installed="1" installDate="1796304911" installEAPI="8">
 				<iuse>test</iuse>
 				<use enabled="0">test</use>
 				<restrict flag="test"/>

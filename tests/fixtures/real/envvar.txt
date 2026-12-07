@@ -1,8 +1,8 @@
 # portage: Portage 3.0.83 (python 3.14.10-final-0, default/linux/amd64/23.0/desktop/plasma, gcc-16, glibc-2.43-r4, 7.3.5-p1-gentoo-dist-bin x86_64)
-# captured: 2026-12-01T14:37Z
+# captured: 2026-12-07T00:31Z
 # scenario: portageq envvar -v
 # command: portageq envvar -v MAKEOPTS EMERGE_DEFAULT_OPTS FEATURES ACCEPT_KEYWORDS PORTAGE_TMPDIR DISTDIR PKGDIR
-MAKEOPTS=-j12
+MAKEOPTS=-j6
 EMERGE_DEFAULT_OPTS='--with-bdeps=y --usepkg-exclude '"'"'media-libs/mesa llvm-core/llvm llvm-core/clang sys-devel/gcc sys-kernel/gentoo-sources media-video/ffmpeg'"'"''
 FEATURES='assume-digests binpkg-docompress binpkg-dostrip binpkg-logs binpkg-multi-instance buildpkg-live cgroup clean-logs compress-index config-protect-if-modified distlocks downgrade-backup ebuild-locks fixlafiles ipc-sandbox merge-sync merge-wait multilib-strict network-sandbox news observability parallel-fetch pid-sandbox pkgdir-index-trusted preserve-libs protect-owned qa-unresolved-soname-deps sandbox split-log strict unknown-features-warn unmerge-backup unmerge-logs unmerge-orphans userfetch userpriv usersandbox usersync xattr'
 ACCEPT_KEYWORDS=amd64

@@ -1,12 +1,12 @@
 # portage: Portage 3.0.83 (python 3.14.10-final-0, default/linux/amd64/23.0/desktop/plasma, gcc-16, glibc-2.43-r4, 7.3.5-p1-gentoo-dist-bin x86_64)
-# captured: 2026-12-01T14:37Z
+# captured: 2026-12-07T00:31Z
 # scenario: emerge --info
 # command: emerge --info
 Portage 3.0.83 (python 3.14.10-final-0, default/linux/amd64/23.0/desktop/plasma, gcc-16, glibc-2.43-r4, 7.3.5-p1-gentoo-dist-bin x86_64)
 =================================================================
 System uname: Linux-7.3.5-p1-gentoo-dist-bin-x86_64-AMD_Ryzen_5_5500-with-glibc2.43
-KiB Mem:    16244468 total,    292544 free
-KiB Swap:    4194300 total,   4140632 free
+KiB Mem:    16244472 total,   1058816 free
+KiB Swap:    4194300 total,   4194300 free
 sh: bash 5.3_p20-r1
 coreutils: (GNU coreutils) 9.12
 ld: GNU ld (Gentoo 2.47 p1) 2.47.0
@@ -41,12 +41,12 @@ gentoo
     sync-uri: rsync://rsync.gentoo.org/gentoo-portage
     priority: -1000
     volatile: False
-    sync-rsync-verify-jobs: 1
-    sync-rsync-verify-metamanifest: yes
     sync-rsync-verify-max-age: 3
-    sync-rsync-extra-opts:
-    timestamp: Mon, 30 Nov 2026 09:45:00 +0000
-    head commit: f85308f3d569c33795d71a063fa05d835cbda6ac
+    sync-rsync-verify-jobs: 1
+    sync-rsync-extra-opts: 
+    sync-rsync-verify-metamanifest: yes
+    timestamp: Thu, 03 Dec 2026 12:15:00 +0000
+    head commit: 84c2f66f8b7b841a6b75294c73f81a828679f9cf
 
 guru
     location: /var/db/repos/guru
@@ -54,8 +54,8 @@ guru
     sync-uri: https://github.com/gentoo-mirror/guru.git
     masters: gentoo
     volatile: False
-    timestamp: Sun, 29 Nov 2026 03:15:43 +0000
-    head commit: 660d232dbed38bf53878d80f0a96dc1a4ffd8cc2
+    timestamp: Wed, 02 Dec 2026 13:30:19 +0000
+    head commit: 162a65ed337facbb40689ea4cbca171db72b7833
 
 hyproverlay
     location: /var/db/repos/hyproverlay
@@ -63,7 +63,7 @@ hyproverlay
     sync-uri: https://codeberg.org/hyproverlay/hyproverlay.git
     masters: gentoo
     volatile: False
-    head commit: 36437e0f1cca16bddf46b31d2487270ea30a3fff
+    head commit: 20675199f66867197e302fb09c610e76b56cea78
 
 steam-overlay
     location: /var/db/repos/steam-overlay
@@ -107,7 +107,7 @@ GENTOO_MIRRORS="https://distfiles.gentoo.org"
 LANG="C.UTF-8"
 LDFLAGS="-Wl,-O1 -Wl,--as-needed -Wl,-z,pack-relative-relocs"
 LEX="flex"
-MAKEOPTS="-j12"
+MAKEOPTS="-j6"
 PKGDIR="/var/cache/binpkgs"
 PORTAGE_COMPRESS="bzip2"
 PORTAGE_CONFIGROOT="/"

@@ -1,13 +1,16 @@
 # portage: Portage 3.0.83 (python 3.14.10-final-0, default/linux/amd64/23.0/desktop/plasma, gcc-16, glibc-2.43-r4, 7.3.5-p1-gentoo-dist-bin x86_64)
-# captured: 2026-12-01T14:37Z
+# captured: 2026-12-07T00:31Z
 # scenario: plain world update preview
 # command: emerge --pretend --verbose --update --deep --newuse @world
 
 These are the packages that would be merged, in order:
 
 Calculating dependencies ... done!
-Dependency resolution took 14.37 s (backtrack: 0/20).
+Dependency resolution took 14.69 s (backtrack: 0/20).
 
+[ebuild   R    ] net-libs/webkit-gtk-2.54.3-r410:4.1/0::gentoo  USE="X avif gstreamer introspection jpegxl lcms pdf (seccomp) spell wayland (-aqua) -custom-cflags -examples -gamepad -keyring* -systemd" CPU_FLAGS_X86="sse sse2" 0 KiB
+[ebuild     U  ] media-video/mpv-0.42.0:0/2::gentoo [0.41.0-r2:0/2::gentoo] USE="X alsa cdda cli curl%* drm dvd egl iconv jpeg lcms libmpv lua pipewire pulseaudio uchardet vaapi vulkan wayland xv zlib (-aqua) -archive -bluray (-coreaudio) -debug -dvb -gamepad -jack -javascript -libcaca -nvenc -openal -rubberband -sdl (-selinux) -sixel -sndio -soc -subrandr% -test -tools -vdpau -zimg" LUA_SINGLE_TARGET="(luajit) (-lua5-1)" PYTHON_SINGLE_TARGET="python3_13 -python3_12 -python3_14 (-python3_15)" 0 KiB
+[ebuild  NS    ] net-libs/webkit-gtk-2.54.3-r600:6/0::gentoo [2.54.3-r410:4.1/0::gentoo] USE="X avif gstreamer introspection jpegxl lcms pdf (seccomp) spell wayland (-aqua) -custom-cflags -examples -gamepad -keyring* -systemd" CPU_FLAGS_X86="sse sse2" 0 KiB
 
-Total: 0 packages, Size of downloads: 0 KiB
+Total: 3 packages (1 upgrade, 1 in new slot, 1 reinstall), Size of downloads: 0 KiB
 # exit: 0
