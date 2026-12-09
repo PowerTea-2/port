@@ -114,6 +114,11 @@
     "output": {
       "additionalProperties": false,
       "properties": {
+        "keep_session_logs": {
+          "default": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
         "quiet_build": {
           "default": true,
           "type": "boolean"
@@ -125,11 +130,6 @@
         "timestamps": {
           "default": true,
           "type": "boolean"
-        },
-        "keep_session_logs": {
-          "default": 100,
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "type": "object"
@@ -147,6 +147,11 @@
           "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
           "type": "string"
         },
+        "edb_dep": {
+          "default": "/var/cache/edb/dep",
+          "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
         "eix_cache": {
           "default": "/var/cache/eix/portage.eix",
           "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
@@ -160,6 +165,11 @@
         "etc_dir": {
           "default": "/etc",
           "description": "From a user-writable config under sudo: absolute path under /etc, /var or /run, no '..'",
+          "type": "string"
+        },
+        "index": {
+          "default": "/var/cache/port/index.bin",
+          "description": "port's package index (built by `sudo port index` and after each sync); \"\" turns it off (lookups use eix)",
           "type": "string"
         },
         "log_dir": {
@@ -275,18 +285,13 @@
     },
     "security": {
       "additionalProperties": false,
-      "type": "object",
-      "description": "Only honoured in /etc/port/config.toml.",
       "properties": {
         "sudo": {
           "default": "full",
-          "enum": [
-            "full",
-            "restricted"
-          ],
           "type": "string"
         }
-      }
+      },
+      "type": "object"
     },
     "tuning": {
       "additionalProperties": false,
@@ -359,6 +364,11 @@
           "default": false,
           "type": "boolean"
         },
+        "min_sync_hours": {
+          "default": 12,
+          "minimum": 0,
+          "type": "integer"
+        },
         "newuse": {
           "default": true,
           "type": "boolean"
@@ -374,11 +384,6 @@
         "with_bdeps": {
           "default": false,
           "type": "boolean"
-        },
-        "min_sync_hours": {
-          "default": 12,
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "type": "object"

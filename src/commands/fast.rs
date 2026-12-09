@@ -1,0 +1,344 @@
+//! Fast mode (`--fast` on sync, update and install): opt-in shortcuts that put speed first.
+//!
+//! - lookups and update checks read port's own index (no eix, no Python);
+//! - the gentoo repository can be switched from rsync to a shallow git clone (`--to-git`), which
+//!   turns a full-tree comparison and verification into fetching the latest commits;
+//! - eix-update runs in the background instead of being waited for;
+//! - `update --fast` asks Portage to resolve only the packages that have a newer version, instead
+//!   of walking the whole @world graph; installs and updates build packages in parallel.
+use super::*;
+use std::path::{Path, PathBuf};
+
+/// The repos.conf file `--to-git` writes; `--to-rsync` removes it.
+pub const GIT_CONF: &str = "zz-port-gentoo-git.conf";
+pub const MIRROR: &str = "https://github.com/gentoo-mirror/gentoo.git";
+pub const RELEASE_KEY: &str = "/usr/share/openpgp-keys/gentoo-release.asc";
+/// Fast mode suggests a full update when the last one is older than this.
+pub const FULL_UPDATE_DAYS: u64 = 7;
+const MARKER: &str = "last-full-update";
+
+/// The repos.conf section `--to-git` writes. Signed commits are verified when the Gentoo release
+/// key is installed (it is wherever rsync verification works).
+pub fn git_conf(key: bool) -> String {
+    let mut s = format!(
+        "# Written by port (port sync --to-git). Undo: sudo port sync --to-rsync\n[gentoo]\nsync-type = git\nsync-uri = {MIRROR}\nsync-depth = 1\n"
+    );
+    if key {
+        s.push_str(&format!("sync-git-verify-commit-signature = yes\nsync-openpgp-key-path = {RELEASE_KEY}\n"));
+    }
+    s
+}
+
+/// `(sync-type, location)` of the gentoo repository, as repos.conf layers it.
+pub fn gentoo(defaults: &Path, portage_dir: &Path) -> Option<(String, PathBuf)> {
+    let r = crate::backend::repos::load(defaults, portage_dir).into_iter().find(|r| r.name == "gentoo")?;
+    Some((r.sync_type, r.location?))
+}
+
+fn portage_dir(ctx: &Ctx) -> PathBuf {
+    ctx.cfg.paths.etc_dir.join("portage")
+}
+
+fn gentoo_here(ctx: &Ctx) -> Option<(String, PathBuf)> {
+    gentoo(Path::new(crate::backend::repos::DEFAULTS), &portage_dir(ctx))
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Why the gentoo tree cannot be moved aside: DISTDIR or PKGDIR inside it, or repos.conf being a
+/// single file (port only adds files to a repos.conf directory).
+pub fn blockers(location: &Path, portage_dir: &Path, distdir: Option<&Path>, pkgdir: Option<&Path>) -> Vec<String> {
+    let mut v = Vec::new();
+    let rc = portage_dir.join("repos.conf");
+    if rc.is_file() {
+        v.push(format!("{} is a single file; port adds its own file to a repos.conf directory. Turn it into a directory first (mkdir, then move the file into it)", rc.display()));
+    }
+    for (name, d) in [("DISTDIR", distdir), ("PKGDIR", pkgdir)] {
+        if let Some(d) = d.filter(|d| d.starts_with(location)) {
+            v.push(format!("{name} ({}) is inside the gentoo tree, which is replaced. Move it out first (make.conf)", d.display()));
+        }
+    }
+    v
+}
+
+fn portage_dirs(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
+    let r = ctx.exec.capture("portageq", &["envvar".into(), "-v".into(), "DISTDIR".into(), "PKGDIR".into()]).ok().filter(|r| r.outcome.success());
+    let get = |k: &str| {
+        r.as_ref()?.stdout.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(|v| PathBuf::from(v.trim().trim_matches('"'))).filter(|p| p.is_absolute())
+    };
+    (get("DISTDIR"), get("PKGDIR"))
+}
+
+/// Recreates `dir` empty with the owner and mode `like` had.
+fn fresh_dir(dir: &Path, like: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::create_dir(dir)?;
+    std::os::unix::fs::chown(dir, Some(like.uid()), Some(like.gid()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(like.mode() & 0o7777))
+}
+
+fn sync_gentoo(ctx: &Ctx) -> Result<i32> {
+    let wf = Workflow {
+        name: "Sync gentoo".into(),
+        invocation: "sync".into(),
+        steps: vec![CommandStep::new(update::SYNC, "emaint", vec!["sync".into(), "-r".into(), "gentoo".into()]).root().mode(RunMode::Summarized)],
+        stop_on_failure: true,
+    };
+    run_workflow(ctx, &wf)
+}
+
+/// `port sync --to-git`: gentoo from rsync to a shallow git clone. The rsync tree is moved aside
+/// (same filesystem: instant) and put back if the first clone fails.
+pub fn cmd_to_git(ctx: &Ctx, p: &mut dyn Prompter, ask: bool) -> Result<i32> {
+    let Some((kind, location)) = gentoo_here(ctx) else {
+        return Err(PortError::Precondition("no [gentoo] repository with a location in repos.conf".into()).into());
+    };
+    if kind == "git" {
+        println!("gentoo already syncs with git ({}).", location.display());
+        return Ok(0);
+    }
+    let pd = portage_dir(ctx);
+    let conf = pd.join("repos.conf").join(GIT_CONF);
+    let aside = with_suffix(&location, ".port-rsync");
+    println!("Switch gentoo ({}) from {} to git:", location.display(), if kind.is_empty() { "no sync" } else { &kind });
+    println!("  1. write {} (sync-type = git, {MIRROR}, depth 1{})", conf.display(), if Path::new(RELEASE_KEY).exists() { ", signed commits verified" } else { "" });
+    println!("  2. move the current tree to {} (kept until you remove it)", aside.display());
+    println!("  3. clone the tree once (a few hundred MB); later syncs fetch only new commits");
+    if dry_run() {
+        println!("Dry run: nothing was changed.");
+        return Ok(0);
+    }
+    require_root(ctx.euid, "sync --to-git", "sync --to-git")?;
+    if ctx.exec.which("git").is_none() {
+        return Err(PortError::Precondition("git is needed: sudo port install dev-vcs/git".into()).into());
+    }
+    let (distdir, pkgdir) = portage_dirs(ctx);
+    let mut why = blockers(&location, &pd, distdir.as_deref(), pkgdir.as_deref());
+    if aside.exists() {
+        why.push(format!("{} exists from an earlier switch; remove it first", aside.display()));
+    }
+    if !why.is_empty() {
+        return Err(PortError::Precondition(format!("cannot switch gentoo to git:\n  {}", why.join("\n  "))).into());
+    }
+    if ask && !yes(p, "Switch now? [y/N] ")? {
+        println!("Cancelled; nothing was changed.");
+        return Ok(crate::exitcode::CANCELLED);
+    }
+    let meta = std::fs::metadata(&location).map_err(|e| PortError::Precondition(format!("{}: {e}", location.display())))?;
+    std::fs::create_dir_all(conf.parent().unwrap_or(&pd))?;
+    std::fs::write(&conf, git_conf(Path::new(RELEASE_KEY).exists()))?;
+    let undo = |made_dir: bool| {
+        if made_dir {
+            let _ = std::fs::remove_dir_all(&location);
+        }
+        let _ = std::fs::rename(&aside, &location);
+        let _ = std::fs::remove_file(&conf);
+    };
+    if let Err(e) = std::fs::rename(&location, &aside) {
+        let _ = std::fs::remove_file(&conf);
+        return Err(PortError::Precondition(format!("cannot move {} aside: {e}; nothing was changed", location.display())).into());
+    }
+    if let Err(e) = fresh_dir(&location, &meta) {
+        undo(location.exists());
+        return Err(PortError::Precondition(format!("cannot create {}: {e}; switched back, nothing was changed", location.display())).into());
+    }
+    let code = sync_gentoo(ctx)?;
+    if code != 0 || !location.join(".git").exists() {
+        undo(true);
+        println!("The git clone did not complete: switched back to {kind}; nothing was changed.");
+        return Ok(if code == 0 { 1 } else { code });
+    }
+    println!("gentoo now syncs with git. The old tree is at {}.", aside.display());
+    if yes(p, "Remove the old tree now? [y/N] ")? {
+        match std::fs::remove_dir_all(&aside) {
+            Ok(()) => println!("Removed {}.", aside.display()),
+            Err(e) => eprintln!("port: cannot remove {}: {e}", aside.display()),
+        }
+    } else {
+        println!("Remove it later with: sudo rm -rf {}   (port sync --to-rsync puts it back)", aside.display());
+    }
+    refresh_index(ctx);
+    Ok(0)
+}
+
+/// `port sync --to-rsync`: undoes `--to-git` (the rsync tree comes back, or is synced afresh).
+pub fn cmd_to_rsync(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
+    let conf = portage_dir(ctx).join("repos.conf").join(GIT_CONF);
+    if !conf.exists() {
+        println!("port did not switch gentoo to git ({} does not exist); nothing to undo.", conf.display());
+        return Ok(1);
+    }
+    let Some((_, location)) = gentoo_here(ctx) else {
+        return Err(PortError::Precondition("no [gentoo] repository with a location in repos.conf".into()).into());
+    };
+    let (aside, git_tree) = (with_suffix(&location, ".port-rsync"), with_suffix(&location, ".port-git"));
+    println!("Back to rsync: remove {}, move the git tree to {}, {}, then sync gentoo.", conf.display(), git_tree.display(), if aside.exists() { format!("put {} back", aside.display()) } else { "start an empty tree".into() });
+    if dry_run() {
+        println!("Dry run: nothing was changed.");
+        return Ok(0);
+    }
+    require_root(ctx.euid, "sync --to-rsync", "sync --to-rsync")?;
+    if git_tree.exists() {
+        return Err(PortError::Precondition(format!("{} exists; remove it first", git_tree.display())).into());
+    }
+    if !yes(p, "Switch back now? [y/N] ")? {
+        println!("Cancelled; nothing was changed.");
+        return Ok(crate::exitcode::CANCELLED);
+    }
+    let saved = std::fs::read_to_string(&conf)?;
+    let meta = std::fs::metadata(&location)?;
+    std::fs::remove_file(&conf)?;
+    std::fs::rename(&location, &git_tree)?;
+    let restored = if aside.exists() { std::fs::rename(&aside, &location) } else { fresh_dir(&location, &meta) };
+    let code = match restored {
+        Ok(()) => sync_gentoo(ctx)?,
+        Err(e) => {
+            eprintln!("port: {e}");
+            1
+        }
+    };
+    if code != 0 {
+        if location.exists() {
+            let _ = std::fs::rename(&location, &aside);
+        }
+        let _ = std::fs::rename(&git_tree, &location);
+        let _ = std::fs::write(&conf, saved);
+        println!("The rsync sync failed: git is back in place; nothing was changed.");
+        return Ok(code);
+    }
+    println!("gentoo syncs with rsync again. The git tree is at {}.", git_tree.display());
+    if yes(p, "Remove it now? [y/N] ")? {
+        let _ = std::fs::remove_dir_all(&git_tree);
+    }
+    refresh_index(ctx);
+    Ok(0)
+}
+
+/// Starts eix-update detached and at low priority (fast mode does not wait for it).
+pub(crate) fn background_eix(ctx: &Ctx) {
+    use std::os::unix::process::CommandExt;
+    if !ctx.cfg.update.eix_update || ctx.euid != 0 || dry_run() {
+        return;
+    }
+    let Some(eix) = ctx.exec.which("eix-update") else { return };
+    if update_tools(ctx).eix_by_sync_hook {
+        return; // the sync already ran it
+    }
+    let mut c = match ctx.exec.which("nice") {
+        Some(n) => {
+            let mut c = std::process::Command::new(n);
+            c.arg("-n19").arg(&eix);
+            c
+        }
+        None => std::process::Command::new(&eix),
+    };
+    c.arg("-q").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).process_group(0);
+    if c.spawn().is_ok() {
+        println!("eix-update is running in the background (port reads its own index meanwhile).");
+    }
+}
+
+/// `port sync --fast`.
+pub fn cmd_sync_fast(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
+    if ctx.euid == 0 && !dry_run() && gentoo_here(ctx).is_some_and(|(k, _)| k == "rsync") {
+        println!("gentoo syncs with rsync: most of a sync is comparing and verifying the whole tree.");
+        if yes(p, "Switch it to git (one-time download; undo: sudo port sync --to-rsync)? [y/N] ")? {
+            let c = cmd_to_git(ctx, p, false)?;
+            if c != 0 {
+                return Ok(c);
+            }
+        }
+    }
+    let code = run_workflow(ctx, &update::build_sync(&ctx.cfg, &update_tools(ctx), false))?;
+    refresh_index(ctx);
+    background_eix(ctx);
+    Ok(code)
+}
+
+fn marker(ctx: &Ctx) -> PathBuf {
+    ctx.cfg.paths.state_dir_or_default().join(MARKER)
+}
+
+/// Called after a successful full (non-fast) update.
+pub(crate) fn mark_full_update(ctx: &Ctx) {
+    let _ = std::fs::write(marker(ctx), crate::runner::logging::now_secs_pub().to_string());
+}
+
+/// Days since the last full update through port, if known.
+pub fn full_update_age_days(ctx: &Ctx) -> Option<u64> {
+    let at: u64 = std::fs::read_to_string(marker(ctx)).ok()?.trim().parse().ok()?;
+    Some(crate::runner::logging::now_secs_pub().saturating_sub(at) / 86_400)
+}
+
+fn fast_note(ctx: &Ctx) {
+    println!("\nFast update: newer versions only. Not covered: rebuilds for USE changes of packages without a new version, dependency cleanup.");
+    match full_update_age_days(ctx) {
+        Some(d) if d < FULL_UPDATE_DAYS => println!("Last full update: {} ago.", if d == 0 { "today".to_string() } else { format!("{d} day(s)") }),
+        Some(d) => println!("Last full update: {d} days ago. Run a full one now and then: sudo port update"),
+        None => println!("Run a full update now and then: sudo port update"),
+    }
+}
+
+/// `port update --fast`.
+pub fn cmd_update_fast(ctx: &Ctx, a: &UpdateArgs, p: &mut dyn Prompter) -> Result<i32> {
+    let full = |why: &str| -> Result<i32> {
+        println!("{why}; running the normal update.");
+        cmd_update(ctx, &UpdateArgs { fast: false, ..a.clone() })
+    };
+    if ctx.cfg.paths.index.is_none() {
+        return full("Fast update needs port's index ([paths] index is off)");
+    }
+    if !a.pretend && !dry_run() {
+        require_root(ctx.euid, "update", "update --fast")?;
+    }
+    let fresh = if a.pretend || a.sync || !ctx.cfg.update.sync { None } else { update::sync_is_fresh(&ctx.cfg) };
+    let synced = !a.pretend && ctx.cfg.update.sync && fresh.is_none();
+    if let Some(age) = fresh {
+        println!("Repositories synced {} (less than {} h): skipping the sync.", crate::backend::emergelog::age_words(age), ctx.cfg.update.min_sync_hours);
+    }
+    if synced {
+        let c = cmd_sync_fast(ctx, p)?;
+        if c != 0 && ctx.cfg.behavior.stop_on_failure {
+            return Ok(c);
+        }
+    }
+    let t = std::time::Instant::now();
+    let Some(l) = crate::index::open_fresh(&ctx.cfg, &ctx.exec, ctx.euid) else {
+        return full("port's index is not up to date (sudo port index)");
+    };
+    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    let world = read_world(ctx).unwrap_or_default();
+    let targets = crate::index::update_targets(&l, &installed, &world);
+    println!("Checked {} installed packages against port's index in {:.0} ms: {} with a newer version.", installed.len(), t.elapsed().as_secs_f64() * 1000.0, targets.len());
+    let w = targets.iter().map(|t| t.atom.len()).max().unwrap_or(0);
+    for t in &targets {
+        println!("  {:<w$}  {} -> {}", t.atom, t.installed, t.available);
+    }
+    if targets.is_empty() {
+        if !a.pretend {
+            fast_note(ctx);
+        }
+        return Ok(0);
+    }
+    let opts = update::UpdateOptions { pretend: a.pretend, no_clean: true, with_bdeps: a.with_bdeps, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode), skip_sync: true };
+    let atoms: Vec<String> = targets.into_iter().map(|t| t.atom).collect();
+    let jobs = update::Jobs::here();
+    let smart = !a.pretend && ctx.cfg.behavior.autounmask;
+    let build = || {
+        let wf = update::build_fast(&ctx.cfg, &opts, &atoms, jobs);
+        if smart {
+            autounmask::SUGGEST_ONLY.iter().fold(wf, |wf, arg| wf.with_arg(update::FAST, arg))
+        } else {
+            wf
+        }
+    };
+    let code = run_with_autounmask(ctx, &build, smart, p)?.code;
+    if !a.pretend {
+        fast_note(ctx);
+    }
+    Ok(code)
+}

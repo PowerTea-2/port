@@ -149,6 +149,14 @@ fn run_task(task: Task, cfg: &Config, exec: &Executor, timeout: Duration) -> Fac
             Err(e) => unavailable(e.to_string()),
         },
         Task::Updates => {
+            // port's index when it is fresh: no subprocess. Read-only here: never rebuilt.
+            if let Some(l) = crate::index::open_fresh(cfg, exec, u32::MAX) {
+                let installed = crate::backend::vdb::scan_names(&cfg.paths.vdb);
+                return match crate::commands::updates_from(&crate::index::installed_candidates(&l, &installed)).len() as u64 {
+                    0 => fact(State::Clean, "none found".into(), Some(0)),
+                    n => fact(State::Attention, format!("{n} available: `port updates`"), Some(n)),
+                };
+            }
             let Some(argv) = task.argv() else { return unavailable("no command".into()) };
             if exec.which(&argv[0]).is_none() {
                 return unavailable("eix not installed".into());

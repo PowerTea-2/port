@@ -97,4 +97,6 @@ log_dir = "/var/log/portage"
 boot_dir = "/boot"
 src_dir = "/usr/src"
 run_dir = "/run/port"            # port edit lock
+edb_dep = "/var/cache/edb/dep"   # Portage's metadata cache (read by port's index for repos without md5-cache)
+# index = "/var/cache/port/index.bin"   # port's package index (search, info, updates, --fast); "" = off (eix)
 # state_dir = "/var/lib/port"  # default: /var/lib/port as root, $XDG_STATE_HOME/port otherwise

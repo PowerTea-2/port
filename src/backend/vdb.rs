@@ -60,7 +60,7 @@ pub fn scan(vdb: &Path) -> Vec<InstalledPkg> {
             }
         }
     }
-    out.sort_by(|a, b| a.atom().cmp(&b.atom()).then(a.version.cmp(&b.version)));
+    out.sort_by(|a, b| atom_cmp(a, b).then_with(|| a.version.cmp(&b.version)));
     out
 }
 
@@ -73,16 +73,32 @@ pub fn read_var(pkg_dir: &Path, name: &str) -> Option<String> {
 /// Installed packages from directory names only (category, name, version): no file inside is
 /// read, so slot and repository are empty. For lookups that need names and versions only.
 pub fn scan_names(vdb: &Path) -> Vec<InstalledPkg> {
-    let mut out: Vec<InstalledPkg> = instances(vdb)
-        .into_iter()
-        .filter_map(|(cpv, _)| {
-            let (cat, pf) = cpv.split_once('/')?;
-            let (name, version) = split_pf(pf)?;
-            Some(InstalledPkg { category: cat.to_string(), name, version, slot: String::new(), repo: String::new() })
-        })
-        .collect();
-    out.sort_by(|a, b| a.atom().cmp(&b.atom()).then(a.version.cmp(&b.version)));
+    // same walk as `instances`, without building a path and a "cat/pf" string per package
+    let mut out = Vec::new();
+    for cat in std::fs::read_dir(vdb).into_iter().flatten().flatten() {
+        let c = cat.file_name();
+        let Some(c) = c.to_str().filter(|c| !c.starts_with('.')) else { continue };
+        for p in std::fs::read_dir(cat.path()).into_iter().flatten().flatten() {
+            let pf = p.file_name();
+            let Some(pf) = pf.to_str().filter(|pf| !pf.starts_with('.') && !pf.starts_with("-MERGING-")) else { continue };
+            if !p.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Some((name, version)) = split_pf(pf) {
+                out.push(InstalledPkg { category: c.to_string(), name, version, slot: String::new(), repo: String::new() });
+            }
+        }
+    }
+    out.sort_by(|a, b| atom_cmp(a, b).then_with(|| a.version.cmp(&b.version)));
     out
+}
+
+/// `a.atom().cmp(&b.atom())` without building the strings.
+fn atom_cmp(a: &InstalledPkg, b: &InstalledPkg) -> std::cmp::Ordering {
+    fn key(p: &InstalledPkg) -> impl Iterator<Item = u8> + '_ {
+        p.category.bytes().chain(std::iter::once(b'/')).chain(p.name.bytes())
+    }
+    key(a).cmp(key(b))
 }
 
 /// `BUILD_TIME` of an installed package (one small read).

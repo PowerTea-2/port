@@ -2,15 +2,13 @@
 use super::*;
 
 pub fn cmd_search(ctx: &Ctx, a: &SearchArgs) -> Result<i32> {
-    eix_ready(ctx)?;
-    stale_warning(ctx);
+    let src = lookup(ctx)?;
     // The vdb scan (thousands of small reads) overlaps with the eix processes.
     let vdb_path = ctx.cfg.paths.vdb.clone();
     let scan = std::thread::spawn(move || {
         let _slot = crate::scheduler::acquire(crate::scheduler::Class::ReadOnly);
         vdb::scan_names(&vdb_path) // only versions are shown
     });
-    let src = EixSource { exec: &ctx.exec };
     let opts = ResolverOptions::from_config(&ctx.cfg.resolver);
     let ranked = if is_atom(&a.query) {
         let installed = scan.join().unwrap_or_default();
@@ -80,8 +78,8 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
         return info_json(ctx, a, &atom, &key, &installed);
     }
     println!("{atom}");
-    if ctx.exec.which("eix").is_some() {
-        let src = EixSource { exec: &ctx.exec };
+    let src = lookup(ctx).ok();
+    if let Some(src) = src {
         if let Ok(mut found) = src.search(&key, SearchMode::Atom) {
             crate::resolver::fill_installed(&mut found, &installed);
             if let Some(c) = found.first() {
@@ -186,7 +184,7 @@ pub fn cmd_info(ctx: &Ctx, a: &InfoArgs, p: &mut dyn Prompter) -> Result<i32> {
 /// For a package that is not installed the sections need equery, which has no JSON: refused.
 fn info_json(ctx: &Ctx, a: &InfoArgs, atom: &str, key: &str, installed: &[vdb::InstalledPkg]) -> Result<i32> {
     use serde_json::{json, Map, Value};
-    let found = if ctx.exec.which("eix").is_some() { EixSource { exec: &ctx.exec }.search(key, SearchMode::Atom).ok().and_then(|f| f.into_iter().next()) } else { None };
+    let found = lookup(ctx).ok().and_then(|s| s.search(key, SearchMode::Atom).ok()).and_then(|f| f.into_iter().next());
     let inst: Vec<(String, std::path::PathBuf)> = vdb::instances(&ctx.cfg.paths.vdb)
         .into_iter()
         .filter(|(cpv, _)| cpv.split_once('/').and_then(|(c, pf)| vdb::split_pf(pf).map(|(n, _)| format!("{c}/{n}"))).as_deref() == Some(key))
@@ -586,20 +584,29 @@ pub fn updates_from(cands: &[crate::backend::eix::Candidate]) -> Vec<Update> {
         .collect()
 }
 
-/// `port updates`: one `eix -u` (about 0.2 s) instead of a full `emerge --pretend`. Approximate:
-/// versions only, no USE changes or rebuilds; says so.
-pub fn cmd_updates(ctx: &Ctx) -> Result<i32> {
-    eix_ready(ctx)?;
-    stale_warning(ctx);
+/// Installed packages with a newer installable version: from port's index when it is fresh
+/// (a few ms), else from one `eix -u`.
+pub fn update_list(ctx: &Ctx) -> Result<Vec<Update>> {
     let vdb_path = ctx.cfg.paths.vdb.clone();
     let scan = std::thread::spawn(move || vdb::scan_names(&vdb_path));
+    if let Some(l) = crate::index::open_fresh(&ctx.cfg, &ctx.exec, ctx.euid) {
+        return Ok(updates_from(&crate::index::installed_candidates(&l, &scan.join().unwrap_or_default())));
+    }
+    eix_ready(ctx)?;
+    stale_warning(ctx);
     let r = ctx.exec.capture("eix", &["--xml".into(), "-u".into()]).map_err(|e| PortError::Eix(e.to_string()))?;
     let mut cands = if r.stdout.contains("<category") { crate::backend::eix::parse_xml(&r.stdout) } else { Vec::new() };
     if cands.is_empty() && r.outcome.code() > 1 {
         return Err(PortError::Eix(format!("eix -u failed (exit {}): {}", r.outcome.code(), r.stderr.trim())).into());
     }
     crate::resolver::fill_installed(&mut cands, &scan.join().unwrap_or_default());
-    let list = updates_from(&cands);
+    Ok(updates_from(&cands))
+}
+
+/// `port updates`: port's index or one `eix -u` instead of a full `emerge --pretend`. Approximate:
+/// versions only, no USE changes or rebuilds; says so.
+pub fn cmd_updates(ctx: &Ctx) -> Result<i32> {
+    let list = update_list(ctx)?;
     if crate::jsonout::on() {
         crate::jsonout::emit(&serde_json::json!({
             "count": list.len(),

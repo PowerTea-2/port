@@ -57,12 +57,13 @@ port                          # numbered menu (help when not on a terminal)
 portui                        # full-screen dashboard
 sudo port update              # sync -> eix-update -> @world -> depclean -> preserved-rebuild
 sudo port update --sync       # sync even if the repositories synced in the last 12 h
+sudo port update --fast       # fast mode: targeted update from port's index (see Performance)
 port update --pretend         # no root needed; --no-clean, --with-bdeps
 sudo port emerge nvim         # eix-resolved; ambiguity -> numbered selection
 sudo port install firefox mpv # one transaction
 sudo port remove firefox      # --deselect, then depclean of exactly that atom (--deselect-only)
 port search llvm
-port updates                  # installed packages with a newer version (one eix -u, ~0.2 s; approximate)
+port updates                  # installed packages with a newer version (port's index: ms; approximate)
 port orphans                  # packages nothing needs: a preview of depclean, with why
 port size [--top N]           # biggest installed packages, total per repository
 port etc                      # pending ._cfg* config updates with a diff each (sudo: then dispatch-conf)
@@ -74,7 +75,8 @@ port info media-libs/mesa [--deps --rdeps --uses --files]
 port history [--limit N] [--native]
 port check
 sudo port clean [--distfiles | --preserved]
-sudo port sync
+sudo port sync [--fast]       # --fast: no eix-update wait; --to-git / --to-rsync switch gentoo
+sudo port index [--status]    # rebuild port's package index (also done after every sync)
 port raw-emerge --help        # untouched passthrough, inherited terminal
 port belongs /usr/bin/vim
 port config
@@ -99,7 +101,7 @@ uses, so it also helps where another `port` is on `PATH`.
 
 #### Package resolution
 Atoms (`cat/pkg`, `=cat/pkg-1.0`, `@set`) go to Portage untouched. Plain names go through
-`eix --xml` (substring, then `-f`), are ranked (exact > prefix > substring > fuzzy)
+port's index (below; `eix --xml` when the index is missing or out of date), are ranked (exact > prefix > substring > fuzzy)
 and auto-selected only when unambiguous: one exact name, or one confident lone match. Everything
 else gives a numbered prompt (`1`, `1,2,3`, `r` refine, `q` cancel). No match never guesses.
 Without eix, atoms still work and `port` says fuzzy resolution needs `app-portage/eix`.
@@ -225,8 +227,8 @@ ready `package.use` line), circular dependencies, fetch failures and fetch restr
 
 ### Quick answers: updates and orphans
 
-`port updates` lists installed packages with a newer installable version from one `eix -u` (about 0.2 s
-instead of a 13 s `emerge --pretend`). It compares versions only, so USE changes and rebuilds are not in it;
+`port updates` lists installed packages with a newer installable version from port's index (a few ms;
+one `eix -u` when the index is not current) instead of a 13 s `emerge --pretend`. It compares versions only, so USE changes and rebuilds are not in it;
 `port update --pretend` stays the exact plan. The dashboard shows the count ("Updates: 5 available").
 
 `port orphans` lists installed packages that are not in @world or @system (read from the profile) and that
@@ -610,10 +612,53 @@ eix_cache = "/var/cache/eix/portage.eix"
 repos_dir = "/var/db/repos"
 portage_tmpdir = "/var/tmp/portage"
 emerge_log = "/var/log/emerge.log"
+index = "/var/cache/port/index.bin"   # port's package index; "" = off (eix)
+edb_dep = "/var/cache/edb/dep"
 ```
 Under `sudo`, HOME may be your user's or root's; use `--config` or `PORT_CONFIG` if unsure.
 
 ## Performance
+
+### port's package index
+
+`/var/cache/port/index.bin` holds every package of every repository (versions, slots, keywords, IUSE,
+description) plus whether each version is installable here: keywords against `ACCEPT_KEYWORDS` and
+`package.accept_keywords`, `package.mask` from the profiles, the repositories and `/etc/portage`, minus
+`package.unmask`. It is read from the metadata caches Portage already keeps (`metadata/md5-cache`, else
+`/var/cache/edb/dep`, else the ebuild's own assignments), on all CPUs: about 0.1–0.7 s for the whole tree.
+`port search`, `info`, `updates`, `install` name resolution and the dashboard's update count read it
+directly (no eix, no Python): milliseconds instead of 50–250 ms.
+
+It is rebuilt by root after every `port sync`/`port update`, or with `sudo port index`; `port index
+--status` shows its state. Before each use port checks it is current (repository caches and mask/keyword
+files by modification time, `make.conf` and the profile): a changed mask or keyword file is applied in
+memory; changed repositories make root rebuild it and make a user fall back to eix. Licences
+(`ACCEPT_LICENSE`) are not evaluated. `[paths] index = ""` turns it off.
+
+### Fast mode (`--fast`)
+
+Opt-in, for when speed matters more than port's usual thoroughness. The menus ask "Use fast version?"
+for update, install and sync.
+
+- **`port sync --fast`** does not wait for `eix-update` (it runs in the background at low priority;
+  port reads its own index meanwhile) and refreshes port's index. When gentoo syncs with rsync, most of
+  the time goes into comparing and verifying the whole tree (about 45 s on a typical machine); fast mode
+  offers to switch it to git once.
+- **`sudo port sync --to-git`** writes `/etc/portage/repos.conf/zz-port-gentoo-git.conf` (`sync-type =
+  git`, the official `gentoo-mirror` repository, depth 1, signed commits verified when
+  `sec-keys/openpgp-keys-gentoo-release` is installed), moves the rsync tree aside, clones once and puts
+  everything back if the clone fails. Later syncs fetch only new commits (seconds). It refuses when
+  `DISTDIR`/`PKGDIR` live inside the tree or `repos.conf` is a single file. `sudo port sync --to-rsync`
+  undoes it.
+- **`sudo port update --fast`**: fast sync, then the index decides which installed packages have a
+  newer installable version in their slot (plus plain @world entries whose newest version is in a new
+  slot), and one `emerge --update --oneshot <those packages>` runs instead of resolving all of @world
+  (15 s → about 3 s of dependency calculation on a 1200-package system; nothing to update means no
+  emerge at all). Not covered: rebuilds for USE changes of packages without a new version, and
+  dependency cleanup. port says how long ago the last full `port update` was and suggests one after 7 days.
+- **Installs and updates in fast mode** add `--dynamic-deps=n` (installed packages' dependencies as
+  recorded when they were built) and parallel builds: `--jobs` (a quarter of the CPUs, at most one per
+  8 GiB of RAM, 1–4) with `--load-average` = CPUs.
 
 ### Native reads, caches and the scheduler
 

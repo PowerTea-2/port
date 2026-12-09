@@ -845,6 +845,7 @@ pub fn config_schema() -> serde_json::Value {
         }
         if name == "paths" {
             props.insert("state_dir".into(), json!({"type": "string", "description": "default: /var/lib/port as root, $XDG_STATE_HOME/port otherwise"}));
+            props.insert("index".into(), json!({"type": "string", "default": "/var/cache/port/index.bin", "description": "port's package index (built by `sudo port index` and after each sync); \"\" turns it off (lookups use eix)"}));
         }
         sections.insert(name.clone(), json!({"type": "object", "properties": Value::Object(props), "additionalProperties": false}));
     }

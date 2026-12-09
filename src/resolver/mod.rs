@@ -5,7 +5,7 @@ pub mod validate;
 pub use validate::validate_query;
 
 use crate::backend::eix::Candidate;
-use crate::backend::vdb::{self, InstalledPkg};
+use crate::backend::vdb::InstalledPkg;
 use crate::errors::PortError;
 use matching::{decide, rank, Decision, MatchKind, Ranked};
 use selection::{choose, Prompter, Selection};
@@ -58,8 +58,12 @@ pub fn is_atom(q: &str) -> bool {
 }
 
 pub fn fill_installed(cands: &mut [Candidate], installed: &[InstalledPkg]) {
+    let mut by: std::collections::HashMap<(&str, &str), Vec<String>> = std::collections::HashMap::new();
+    for p in installed {
+        by.entry((p.category.as_str(), p.name.as_str())).or_default().push(p.version.clone());
+    }
     for c in cands {
-        c.installed = vdb::versions_of(installed, &c.atom());
+        c.installed = by.get(&(c.category.as_str(), c.name.as_str())).cloned().unwrap_or_default();
     }
 }
 
@@ -71,15 +75,14 @@ pub struct VdbSource<'a> {
 impl PackageSource for VdbSource<'_> {
     fn search(&self, _q: &str, _m: SearchMode) -> Result<Vec<Candidate>, PortError> {
         let mut map: Vec<Candidate> = Vec::new();
+        let mut at: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
         for p in self.installed {
-            match map.iter_mut().find(|c| c.category == p.category && c.name == p.name) {
-                Some(c) => c.installed.push(p.version.clone()),
-                None => map.push(Candidate {
-                    category: p.category.clone(),
-                    name: p.name.clone(),
-                    installed: vec![p.version.clone()],
-                    ..Default::default()
-                }),
+            match at.get(&(p.category.as_str(), p.name.as_str())) {
+                Some(&i) => map[i].installed.push(p.version.clone()),
+                None => {
+                    at.insert((p.category.as_str(), p.name.as_str()), map.len());
+                    map.push(Candidate { category: p.category.clone(), name: p.name.clone(), installed: vec![p.version.clone()], ..Default::default() });
+                }
             }
         }
         Ok(map)
@@ -87,8 +90,9 @@ impl PackageSource for VdbSource<'_> {
 }
 
 pub fn merge(into: &mut Vec<Candidate>, more: Vec<Candidate>) {
+    let mut seen: std::collections::HashSet<(String, String)> = into.iter().map(|x| (x.category.clone(), x.name.clone())).collect();
     for c in more {
-        if !into.iter().any(|x| x.atom() == c.atom()) {
+        if seen.insert((c.category.clone(), c.name.clone())) {
             into.push(c);
         }
     }

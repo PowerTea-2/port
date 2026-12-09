@@ -73,7 +73,9 @@ fn maintenance(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
                 cmd_clean(ctx, &CleanArgs { distfiles: true, deep, ..Default::default() })?
             }
             4 => cmd_check(ctx, false)?,
-            5 => cmd_sync(ctx)?,
+            5 => {
+                if yes(p, "Use fast version? [y/N] ")? { cmd_sync_fast(ctx, p)? } else { cmd_sync(ctx)? }
+            }
             6 => match words(p, "Installed package to rebuild: ").first() {
                 Some(q) => cmd_rebuild(ctx, q, Vec::new(), p)?,
                 None => 0,
@@ -148,13 +150,16 @@ pub fn run_menu_item(ctx: &Ctx, item: MenuItem, p: &mut dyn Prompter, bin: Binpk
     match item {
         MenuItem::Update => {
             let bin = ask_binpkg(p, bin)?;
-            cmd_update(ctx, &UpdateArgs { bin: BinpkgArgs { binpkg: Some(bin), binpkg_only: None }, ..Default::default() })
+            let fast = yes(p, "Use fast version (targeted update, parallel builds)? [y/N] ")?;
+            let a = UpdateArgs { bin: BinpkgArgs { binpkg: Some(bin), binpkg_only: None }, fast, ..Default::default() };
+            if fast { cmd_update_fast(ctx, &a, p) } else { cmd_update(ctx, &a) }
         }
         MenuItem::Install => {
             let w = words(p, "Packages to install (names or atoms): ");
             if w.is_empty() { return Ok(0); }
             let bin = ask_binpkg(p, bin)?;
-            cmd_install(ctx, &w, false, false, bin, p)
+            let fast = yes(p, "Use fast version (parallel builds)? [y/N] ")?.then(update::Jobs::here);
+            cmd_install_opts(ctx, &w, &install::InstallOptions { binpkg: bin, autounmask: true, fast, ..Default::default() }, p)
         }
         MenuItem::Remove => {
             let w = words(p, "Packages to remove: ");

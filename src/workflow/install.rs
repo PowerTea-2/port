@@ -12,11 +12,13 @@ pub struct InstallOptions {
     pub reinstall: bool,
     /// Let port handle Portage's autounmask suggestions (Portage only prints them, never writes).
     pub autounmask: bool,
+    /// Fast mode: parallel builds and recorded dependencies (see `update::fast_args`).
+    pub fast: Option<super::update::Jobs>,
 }
 
 /// One emerge invocation for all atoms, so Portage resolves them as a single transaction.
 pub fn build(atoms: &[String], cfg: &Config, pretend: bool, binpkg: BinpkgMode) -> Workflow {
-    build_with(atoms, cfg, &InstallOptions { pretend, binpkg, reinstall: true, autounmask: false })
+    build_with(atoms, cfg, &InstallOptions { pretend, binpkg, reinstall: true, autounmask: false, fast: None })
 }
 
 pub fn build_with(atoms: &[String], cfg: &Config, o: &InstallOptions) -> Workflow {
@@ -28,6 +30,9 @@ pub fn build_with(atoms: &[String], cfg: &Config, o: &InstallOptions) -> Workflo
     }
     if o.autounmask {
         extra.extend(autounmask::SUGGEST_ONLY.iter().map(|s| s.to_string()));
+    }
+    if let Some(j) = o.fast {
+        extra.extend(super::update::fast_args(j, o.pretend));
     }
     args.splice(at..at, extra);
     let mut step = CommandStep::new(STEP, "emerge", args).note(&format!("Binary packages: {}", o.binpkg.describe()));

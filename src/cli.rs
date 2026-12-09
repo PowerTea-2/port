@@ -41,8 +41,8 @@ pub enum Command {
     Check(CheckArgs),
     /// Dependency cleanup (default), or distfile / preserved-library maintenance
     Clean(CleanArgs),
-    /// Synchronize repositories and refresh the eix index
-    Sync,
+    /// Synchronize repositories, refresh the eix index and port's index (--fast, --to-git)
+    Sync(SyncArgs),
     /// Pass arguments straight to emerge, unmodified
     #[command(name = "raw-emerge", disable_help_flag = true, disable_version_flag = true, trailing_var_arg = true)]
     RawEmerge {
@@ -90,6 +90,12 @@ pub enum Command {
     Moo,
     /// One tip about port
     Tip,
+    /// port's package index: rebuild it (root), or show whether it is fresh (--status)
+    Index {
+        /// Show where it is, its size and whether it is fresh; changes nothing
+        #[arg(long)]
+        status: bool,
+    },
     /// Reinstall an earlier version of an installed package from a binary package in PKGDIR (no compiling)
     Rollback {
         /// Installed package: name or category/name
@@ -484,7 +490,7 @@ pub enum NewsAction {
     Read,
 }
 
-#[derive(Args, Debug, Default)]
+#[derive(Args, Debug, Default, Clone)]
 pub struct UpdateArgs {
     /// Only show what would be updated (no root needed)
     #[arg(short, long)]
@@ -498,6 +504,10 @@ pub struct UpdateArgs {
     /// Sync even when the repositories were synced recently ([update] min_sync_hours)
     #[arg(long)]
     pub sync: bool,
+    /// Fast mode: fast sync, then one targeted emerge for the packages port's index shows a newer
+    /// version for (no @world graph walk, no dependency cleanup)
+    #[arg(long)]
+    pub fast: bool,
     #[command(flatten)]
     pub bin: BinpkgArgs,
 }
@@ -516,8 +526,25 @@ pub struct InstallArgs {
     /// Rebuild packages that are already installed (default: keep them, add to @world)
     #[arg(long)]
     pub reinstall: bool,
+    /// Fast mode: parallel builds (--jobs) and installed packages' recorded dependencies
+    #[arg(long)]
+    pub fast: bool,
     #[command(flatten)]
     pub bin: BinpkgArgs,
+}
+
+#[derive(Args, Debug, Default, Clone)]
+pub struct SyncArgs {
+    /// Fast mode: offers to switch gentoo from rsync to git, skips the eix-update wait
+    /// (it runs in the background) and refreshes port's index
+    #[arg(long)]
+    pub fast: bool,
+    /// Switch the gentoo repository to git (shallow clone of the official mirror; signed commits verified)
+    #[arg(long, conflicts_with = "to_rsync")]
+    pub to_git: bool,
+    /// Undo --to-git: back to rsync
+    #[arg(long)]
+    pub to_rsync: bool,
 }
 
 #[derive(Args, Debug)]

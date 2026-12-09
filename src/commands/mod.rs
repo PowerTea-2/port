@@ -22,12 +22,14 @@ use anyhow::Result;
 use std::io::IsTerminal;
 
 mod autounmask_cmd;
+mod fast;
 mod install_cmd;
 mod menu;
 mod query;
 mod rebuild_cmd;
 mod run;
 pub use autounmask_cmd::*;
+pub use fast::*;
 pub use install_cmd::*;
 pub use menu::*;
 pub use query::*;
@@ -67,7 +69,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         Some(Command::Emerge(a)) => cmd_install_opts(
             ctx,
             &a.packages,
-            &install::InstallOptions { pretend: a.pretend, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode), reinstall: a.reinstall, autounmask: !a.no_autounmask },
+            &install::InstallOptions { pretend: a.pretend, binpkg: a.bin.resolve(ctx.cfg.binpkg.mode), reinstall: a.reinstall, autounmask: !a.no_autounmask, fast: a.fast.then(update::Jobs::here) },
             &mut p,
         ),
         Some(Command::Remove(a)) => cmd_remove(ctx, &a, &mut p),
@@ -76,7 +78,10 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
         Some(Command::History(a)) => cmd_history(ctx, &a),
         Some(Command::Check(a)) => cmd_check(ctx, a.full),
         Some(Command::Clean(a)) => cmd_clean(ctx, &a),
-        Some(Command::Sync) => cmd_sync(ctx),
+        Some(Command::Sync(a)) if a.to_git => cmd_to_git(ctx, &mut p, true),
+        Some(Command::Sync(a)) if a.to_rsync => cmd_to_rsync(ctx, &mut p),
+        Some(Command::Sync(a)) if a.fast => cmd_sync_fast(ctx, &mut p),
+        Some(Command::Sync(_)) => cmd_sync(ctx),
         Some(Command::RawEmerge { args }) => cmd_raw_emerge(ctx, &args),
         Some(Command::Belongs { path }) => cmd_belongs(ctx, &path),
         Some(Command::Autounmask(a)) => cmd_autounmask(ctx, &a, &mut p),
@@ -100,6 +105,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Ctx) -> Result<i32> {
             print!("{}", crate::completion::script(shell, crate::entry::command(), crate::entry::bin_name()));
             Ok(0)
         }
+        Some(Command::Index { status }) => cmd_index(ctx, status),
         Some(Command::Rollback { package }) => crate::maint::cmd_rollback(ctx, &package, &mut p),
         Some(Command::Packages { installed, prefix }) => {
             for n in crate::completion::package_names(&ctx.cfg, installed, &prefix) {

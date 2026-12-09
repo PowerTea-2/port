@@ -9,6 +9,8 @@ pub const DEFAULTS: &str = "/usr/share/portage/config/repos.conf";
 pub struct Repo {
     pub name: String,
     pub location: Option<PathBuf>,
+    /// `sync-type` as written (`rsync`, `git`, ...); empty for a local repository.
+    pub sync_type: String,
     /// Has a `sync-type`: `emaint sync` updates it. Without one it is a local repository.
     pub synced: bool,
     /// `auto-sync = no` keeps `emaint sync --auto` away from it.
@@ -33,7 +35,10 @@ pub fn parse(files: &[PathBuf]) -> Vec<Repo> {
                 let v = v.trim();
                 match k.trim() {
                     "location" => out[i].location = Some(PathBuf::from(v)),
-                    "sync-type" => out[i].synced = !v.is_empty(),
+                    "sync-type" => {
+                        out[i].synced = !v.is_empty();
+                        out[i].sync_type = v.to_string();
+                    }
                     "auto-sync" => out[i].auto_sync = !matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "0"),
                     _ => {}
                 }

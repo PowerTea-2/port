@@ -17,18 +17,43 @@ pub struct Ranked {
 }
 
 pub fn levenshtein(a: &str, b: &str) -> usize {
+    if a.is_ascii() && b.is_ascii() {
+        return distance(a.as_bytes(), b.as_bytes(), |x, y| x == y);
+    }
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut cur = vec![i; b.len() + 1];
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-        }
-        prev = cur;
+    distance(&a, &b, |x, y| x == y)
+}
+
+/// ASCII-case-insensitive distance; non-ASCII bytes compare exactly.
+pub fn levenshtein_nocase(a: &str, b: &str) -> usize {
+    distance(a.as_bytes(), b.as_bytes(), |x, y| x.eq_ignore_ascii_case(y))
+}
+
+/// Single-row edit distance; package names are short, so the row lives
+/// on the stack and the hot fuzzy-search path never allocates.
+fn distance<T>(a: &[T], b: &[T], eq: impl Fn(&T, &T) -> bool) -> usize {
+    let mut stack = [0usize; 128];
+    let mut heap = Vec::new();
+    let row: &mut [usize] = if b.len() < stack.len() {
+        &mut stack[..=b.len()]
+    } else {
+        heap.resize(b.len() + 1, 0);
+        &mut heap
+    };
+    for (j, cell) in row.iter_mut().enumerate() {
+        *cell = j;
     }
-    prev[b.len()]
+    for (i, ca) in a.iter().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = (up + 1).min(row[j] + 1).min(diag + usize::from(!eq(ca, cb)));
+            diag = up;
+        }
+    }
+    row[b.len()]
 }
 
 pub fn classify(query: &str, name: &str, max_distance: usize) -> Option<(MatchKind, u32)> {
@@ -66,11 +91,7 @@ pub fn rank(query: &str, cands: Vec<Candidate>, max_distance: usize) -> Vec<Rank
             })
         })
         .collect();
-    v.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.candidate.atom().cmp(&b.candidate.atom()))
-    });
+    v.sort_by_cached_key(|r| (std::cmp::Reverse(r.score), r.candidate.atom()));
     v
 }
 
@@ -125,6 +146,10 @@ mod tests {
         assert_eq!(levenshtein("nvim", "vim"), 1);
         assert_eq!(levenshtein("nvim", "neovim"), 2);
         assert_eq!(levenshtein("", "abc"), 3);
+        assert_eq!(levenshtein("kitten", "sitting"), 3);
+        assert_eq!(levenshtein("héllo", "hello"), 1);
+        assert_eq!(levenshtein_nocase("NeoVim", "neovim"), 0);
+        assert_eq!(levenshtein(&"a".repeat(200), &"b".repeat(200)), 200);
     }
 
     #[test]

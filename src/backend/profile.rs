@@ -3,14 +3,20 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// `cat/pn` of every @system package, or None when the profile cannot be read.
-pub fn system_set(portage_dir: &Path, repos: &[crate::backend::repos::Repo]) -> Option<BTreeSet<String>> {
+/// The profile directories in the order Portage stacks them (parents first), then
+/// `/etc/portage/profile`; None when `make.profile` cannot be resolved.
+pub fn dirs(portage_dir: &Path, repos: &[crate::backend::repos::Repo]) -> Option<Vec<PathBuf>> {
     let top = std::fs::canonicalize(portage_dir.join("make.profile")).ok()?;
     let mut order = Vec::new();
     stack(&top, repos, &mut order, 0);
     order.push(portage_dir.join("profile"));
+    Some(order)
+}
+
+/// `cat/pn` of every @system package, or None when the profile cannot be read.
+pub fn system_set(portage_dir: &Path, repos: &[crate::backend::repos::Repo]) -> Option<BTreeSet<String>> {
     let mut set = BTreeSet::new();
-    for dir in order {
+    for dir in dirs(portage_dir, repos)? {
         for l in std::fs::read_to_string(dir.join("packages")).unwrap_or_default().lines().map(str::trim) {
             let (remove, atom) = match l.strip_prefix("-*") {
                 Some(a) => (true, a),
@@ -72,7 +78,7 @@ mod tests {
         std::fs::create_dir_all(etc.join("profile")).unwrap();
         std::fs::write(etc.join("profile/packages"), "*app-editors/vim\n").unwrap();
         std::os::unix::fs::symlink(prof.join("desktop"), etc.join("make.profile")).unwrap();
-        let repos = vec![crate::backend::repos::Repo { name: "gentoo".into(), location: Some(d.path().join("repo")), synced: true, auto_sync: true }];
+        let repos = vec![crate::backend::repos::Repo { name: "gentoo".into(), location: Some(d.path().join("repo")), sync_type: "rsync".into(), synced: true, auto_sync: true }];
         let s = system_set(&etc, &repos).unwrap();
         assert_eq!(s.into_iter().collect::<Vec<_>>(), ["app-editors/vim", "sys-apps/coreutils", "sys-apps/systemd-utils", "sys-apps/which"]);
         assert!(system_set(&d.path().join("none"), &repos).is_none(), "no profile: unknown, not empty");

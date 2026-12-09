@@ -181,7 +181,10 @@ fn running_a_queue_hands_the_terminal_to_emerge() {
         assert!(r.cooked(), "terminal usable afterwards");
         return;
     }
-    // As root: the TUI is gone and emerge's output is on the real terminal
+    // As root: the TUI is gone; the plain terminal asks about fast mode (Enter: no), then
+    // emerge's output is on the real terminal
+    assert!(r.wait_for("Use fast version", 20), "{}", r.text());
+    r.writer.write_all(b"\r").unwrap();
     let ok = r.wait_for("FAKE-EMERGE-RAN", 20);
     // answer any confirmation the workflow asks for, then quit whatever is on screen
     r.writer.write_all(b"n\r").ok();

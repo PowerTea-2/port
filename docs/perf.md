@@ -82,6 +82,30 @@ One eix process for search (`-s q -o -f -s q`) instead of two in parallel: slowe
 (vim 41.4 → 46.8, llvm 36.3 → 40.8, firefox 35.4 → 38.1, qt 41.3 → 50.1 ms) and one package fewer for
 `qt` (343 vs 344). Search keeps two processes.
 
+## Fast mode (2026-12-09)
+
+Measured on the user's machine first (`contrib/measure-fast.sh`, Ryzen 5 5500, 1,199 packages):
+
+| | s |
+| :-- | --: |
+| `emaint sync --auto` (gentoo rsync 45–47 s, four git overlays 0–2 s each) | 48–51 |
+| `eix-update` | 3.8 |
+| `emerge -puDN @world` | 15.3 |
+| same, `--dynamic-deps=n` | 14.0 |
+| `emerge -pu` with the 4 packages that had updates | 3.4 |
+| `eix -s vim` / `eix -u` / `portageq best_visible` | 0.047 / 0.235 / 0.222 |
+
+Conclusions: the sync is gentoo's rsync (tree comparison and verification), not the overlays, so
+parallel syncs would save under 5 s while a git mirror turns 45 s into seconds; a targeted update
+cuts dependency calculation by ~4x; `--dynamic-deps=n` alone is 8 %; PyPy is not available for Portage
+there. Hence: port's own index, `sync --to-git`, `update --fast`.
+
+port's index on a synthetic tree of 36,708 cache entries (22,100 packages, 1,200 installed), release
+build, medians of 21 runs: cold build 0.68 s, rebuild 0.1 s; `search zzz` (no hit, fuzzy fallback)
+6.9 ms, `updates` 8.9 ms, `info` 6.1 ms. Instructions for `search zzz` went from 107.5 M to 32 M after
+removing per-comparison allocations (fuzzy distance, vdb sort, name table). On the real machine:
+`sudo contrib/measure-index.sh`.
+
 ## Latest run
 
 <!-- latest-run -->

@@ -20,6 +20,77 @@ pub(crate) fn eix_ready(ctx: &Ctx) -> Result<(), PortError> {
     require_tool(&ctx.exec, "eix", "Fuzzy package resolution requires it. Install it, or pass a category-qualified atom such as app-editors/neovim.")
 }
 
+/// Where package lookups go: port's index when it is fresh (no subprocess), else eix.
+pub enum Lookup<'a> {
+    Index(Box<crate::index::Loaded>),
+    Eix(EixSource<'a>),
+}
+
+impl PackageSource for Lookup<'_> {
+    fn search(&self, q: &str, m: SearchMode) -> Result<Vec<crate::backend::eix::Candidate>, PortError> {
+        match self {
+            Lookup::Index(l) => l.search(q, m),
+            Lookup::Eix(e) => e.search(q, m),
+        }
+    }
+    fn search_all(&self, q: &str, modes: &[SearchMode]) -> Vec<Result<Vec<crate::backend::eix::Candidate>, PortError>> {
+        match self {
+            Lookup::Index(l) => l.search_all(q, modes),
+            Lookup::Eix(e) => e.search_all(q, modes),
+        }
+    }
+}
+
+/// `port index`: rebuild port's package index (root), or `--status`.
+pub fn cmd_index(ctx: &Ctx, status: bool) -> Result<i32> {
+    let Some(path) = ctx.cfg.paths.index.clone() else {
+        println!("The index is off ([paths] index = \"\").");
+        return Ok(1);
+    };
+    let inp = crate::index::Inputs::from_config(&ctx.cfg);
+    if status {
+        let t = std::time::Instant::now();
+        let Some(l) = crate::index::Loaded::open(&path) else {
+            println!("No index at {} yet. Build it: sudo port index", path.display());
+            return Ok(1);
+        };
+        let state = crate::index::freshness(&l.header, &inp);
+        let versions: usize = l.all().iter().map(|p| p.versions.len()).sum();
+        println!("{}: {} packages, {} versions, {} KiB, repositories: {}", path.display(), l.len(), versions, std::fs::metadata(&path).map_or(0, |m| m.len() / 1024), l.header.repos.join(", "));
+        println!("ACCEPT_KEYWORDS: {}   ARCH: {}", l.header.accept_keywords, l.header.arch);
+        println!(
+            "State: {} (checked in {:.1} ms)",
+            match state {
+                crate::index::Freshness::Fresh => "fresh",
+                crate::index::Freshness::ConfigChanged => "a mask/keyword file changed: visibility is recomputed when read",
+                crate::index::Freshness::Stale => "stale (the repositories changed): sudo port index",
+            },
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        return Ok(if state == crate::index::Freshness::Stale { 1 } else { 0 });
+    }
+    if !dry_run() {
+        require_root(ctx.euid, "index", "index")?;
+    } else {
+        println!("[dry-run] would rebuild {}", path.display());
+        return Ok(0);
+    }
+    let t = std::time::Instant::now();
+    let (pkgs, vers) = crate::index::refresh(&ctx.cfg, &ctx.exec, &path).map_err(PortError::Precondition)?;
+    println!("Index: {pkgs} packages, {vers} versions from {} repositories in {:.2} s -> {}", inp.repos.len(), t.elapsed().as_secs_f64(), path.display());
+    Ok(0)
+}
+
+/// The index when it is fresh; otherwise eix, checked and warned about as before.
+pub fn lookup(ctx: &Ctx) -> Result<Lookup<'_>, PortError> {
+    if let Some(l) = crate::index::open_fresh(&ctx.cfg, &ctx.exec, ctx.euid) {
+        return Ok(Lookup::Index(Box::new(l)));
+    }
+    eix_ready(ctx)?;
+    stale_warning(ctx);
+    Ok(Lookup::Eix(EixSource { exec: &ctx.exec }))
+}
+
 pub(crate) fn resolve(ctx: &Ctx, queries: &[String], installed_only: bool, p: &mut dyn Prompter) -> Result<Vec<String>> {
     resolve_in(ctx, &vdb::scan(&ctx.cfg.paths.vdb), queries, installed_only, p)
 }
@@ -33,13 +104,14 @@ pub(crate) fn resolve_in(ctx: &Ctx, installed: &[vdb::InstalledPkg], queries: &[
     if installed_only {
         return Ok(resolve_all(&VdbSource { installed }, installed, queries, &opts, p)?);
     }
-    eix_ready(ctx)?;
-    stale_warning(ctx);
-    let src = EixSource { exec: &ctx.exec };
+    let src = lookup(ctx)?;
     Ok(resolve_all(&src, installed, queries, &opts, p)?)
 }
 
 pub fn cmd_update(ctx: &Ctx, a: &UpdateArgs) -> Result<i32> {
+    if a.fast {
+        return cmd_update_fast(ctx, a, &mut StdioPrompter);
+    }
     let fresh = if a.pretend || a.sync || !ctx.cfg.update.sync { None } else { update::sync_is_fresh(&ctx.cfg) };
     if let Some(age) = fresh {
         println!(
@@ -66,6 +138,12 @@ pub fn cmd_update(ctx: &Ctx, a: &UpdateArgs) -> Result<i32> {
         }
     };
     let code = run_with_autounmask(ctx, &build, smart, &mut StdioPrompter)?.code;
+    if !a.pretend && !opts.skip_sync {
+        refresh_index(ctx);
+    }
+    if code == 0 && !a.pretend && !dry_run() && ctx.euid == 0 {
+        mark_full_update(ctx);
+    }
     if code == 0 && !a.pretend && !dry_run() && ctx.cfg.preflight.enabled {
         for l in post_update_checklist(ctx) {
             println!("{l}");
@@ -101,7 +179,7 @@ pub fn post_update_checklist(ctx: &Ctx) -> Vec<String> {
 }
 
 pub fn cmd_install(ctx: &Ctx, packages: &[String], pretend: bool, no_autounmask: bool, binpkg: BinpkgMode, p: &mut dyn Prompter) -> Result<i32> {
-    cmd_install_opts(ctx, packages, &install::InstallOptions { pretend, binpkg, reinstall: false, autounmask: !no_autounmask }, p)
+    cmd_install_opts(ctx, packages, &install::InstallOptions { pretend, binpkg, reinstall: false, autounmask: !no_autounmask, fast: None }, p)
 }
 
 pub fn cmd_install_opts(ctx: &Ctx, packages: &[String], o: &install::InstallOptions, p: &mut dyn Prompter) -> Result<i32> {
@@ -222,14 +300,28 @@ pub fn cmd_clean_logs(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
 }
 
 pub fn cmd_sync(ctx: &Ctx) -> Result<i32> {
-    let mut cfg = ctx.cfg.clone();
-    cfg.update.sync = true;
-    let tools = update_tools(ctx);
-    let mut wf = update::build(&cfg, &update::UpdateOptions::default(), &tools);
-    wf.name = "Sync".into();
-    wf.invocation = "sync".into();
-    wf.steps.retain(|s| s.name == update::SYNC || s.name == update::EIX);
-    run_workflow(ctx, &wf)
+    let code = run_workflow(ctx, &update::build_sync(&ctx.cfg, &update_tools(ctx), true))?;
+    refresh_index(ctx);
+    Ok(code)
+}
+
+/// After a sync: brings port's index up to date (root, index on, something changed), so later
+/// lookups, also as a user, read it instead of falling back to eix.
+pub(crate) fn refresh_index(ctx: &Ctx) {
+    let Some(path) = ctx.cfg.paths.index.as_ref() else { return };
+    if ctx.euid != 0 || dry_run() {
+        return;
+    }
+    let inp = crate::index::Inputs::from_config(&ctx.cfg);
+    let current = crate::index::Loaded::open(path).map(|l| crate::index::freshness(&l.header, &inp));
+    if current == Some(crate::index::Freshness::Fresh) || inp.repos.is_empty() {
+        return;
+    }
+    let t = std::time::Instant::now();
+    match crate::index::refresh(&ctx.cfg, &ctx.exec, path) {
+        Ok((p, v)) => println!("port index: {p} packages, {v} versions ({:.2} s)", t.elapsed().as_secs_f64()),
+        Err(e) => eprintln!("port: the package index was not refreshed: {e}"),
+    }
 }
 
 pub fn cmd_raw_emerge(ctx: &Ctx, args: &[String]) -> Result<i32> {

@@ -7,6 +7,99 @@ pub const EIX: &str = "Refresh eix index";
 pub const WORLD: &str = "Update @world";
 pub const DEPCLEAN: &str = "Dependency cleanup";
 pub const PRESERVED: &str = "Preserved library rebuild";
+pub const FAST: &str = "Update installed packages (fast)";
+
+/// Parallel builds for fast mode: `--jobs` and the load limit that goes with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Jobs {
+    pub jobs: usize,
+    pub load: usize,
+}
+
+impl Jobs {
+    /// A quarter of the CPUs, at most one job per 8 GiB of RAM, 1 to 4; load limit = CPUs.
+    pub fn auto(cpus: usize, mem_kib: u64) -> Jobs {
+        let by_mem = usize::try_from(mem_kib / (8 * 1024 * 1024)).unwrap_or(usize::MAX);
+        Jobs { jobs: (cpus / 4).min(by_mem).clamp(1, 4), load: cpus.max(1) }
+    }
+
+    /// The machine this runs on.
+    pub fn here() -> Jobs {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mem = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemTotal:").and_then(|v| v.split_whitespace().next()?.parse().ok())))
+            .unwrap_or(0);
+        Jobs::auto(cpus, mem)
+    }
+
+    /// The emerge options (none for a single job).
+    pub fn args(self) -> Vec<String> {
+        if self.jobs > 1 {
+            vec![format!("--jobs={}", self.jobs), format!("--load-average={}", self.load)]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Emerge options fast mode adds: installed packages' dependencies as recorded at build time
+/// (no re-reading of their ebuilds), and parallel builds.
+pub fn fast_args(jobs: Jobs, pretend: bool) -> Vec<String> {
+    let mut a = vec!["--dynamic-deps=n".to_string()];
+    if !pretend {
+        a.extend(jobs.args());
+    }
+    a
+}
+
+/// `port update --fast`: one targeted emerge for the packages the index says have a newer
+/// version (no @world graph walk), then the preserved-library rebuild. No dependency cleanup.
+pub fn build_fast(cfg: &Config, opts: &UpdateOptions, targets: &[String], jobs: Jobs) -> Workflow {
+    let mut args: Vec<String> = vec![if opts.pretend { "--pretend" } else { "--ask" }.into(), "--verbose".into(), "--update".into(), "--oneshot".into()];
+    if cfg.update.changed_use {
+        args.push("--changed-use".into());
+    } else if cfg.update.newuse {
+        args.push("--newuse".into());
+    }
+    if cfg.update.keep_going {
+        args.push("--keep-going".into());
+    }
+    emerge::push_binpkg(&mut args, opts.binpkg);
+    if opts.with_bdeps || cfg.update.with_bdeps {
+        args.push("--with-bdeps=y".into());
+    }
+    if cfg.output.quiet_build && !opts.pretend {
+        args.push("--quiet-build=y".into());
+    }
+    args.extend(fast_args(jobs, opts.pretend));
+    args.extend(targets.iter().cloned());
+    let mut step = CommandStep::new(FAST, "emerge", args).note(&format!("Binary packages: {}", opts.binpkg.describe()));
+    if !opts.pretend {
+        step = step.root().mode(RunMode::Progress);
+    }
+    let mut wf = Workflow {
+        name: "Fast update".into(),
+        invocation: if opts.pretend { "update --fast --pretend".into() } else { "update --fast".into() },
+        steps: vec![step],
+        stop_on_failure: cfg.behavior.stop_on_failure,
+    };
+    if !opts.pretend && cfg.update.preserved_rebuild {
+        wf.steps.push(
+            CommandStep::new(PRESERVED, "emerge", emerge::preserved_rebuild(cfg.output.quiet_build))
+                .root()
+                .mode(RunMode::Progress)
+                .after(FAST)
+                .precheck(Precheck {
+                    program: "emerge".into(),
+                    arguments: emerge::preserved_preview(),
+                    skip_if_contains: vec!["nothing to merge".into(), "no packages to merge".into()],
+                    show_output: false,
+                }),
+        );
+    }
+    wf
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOptions {
@@ -16,6 +109,19 @@ pub struct UpdateOptions {
     pub binpkg: BinpkgMode,
     /// The repositories are fresh (see `sync_is_fresh`): no sync and eix refresh this time.
     pub skip_sync: bool,
+}
+
+/// The sync alone (`port sync`): emaint sync, plus eix-update unless `eix` is false (fast mode
+/// refreshes eix in the background instead).
+pub fn build_sync(cfg: &Config, tools: &Tools, eix: bool) -> Workflow {
+    let mut cfg = cfg.clone();
+    cfg.update.sync = true;
+    cfg.update.eix_update &= eix;
+    let mut wf = build(&cfg, &UpdateOptions::default(), tools);
+    wf.name = "Sync".into();
+    wf.invocation = "sync".into();
+    wf.steps.retain(|s| s.name == SYNC || s.name == EIX);
+    wf
 }
 
 /// Seconds since the least recently synced repository (of those `emaint sync --auto` syncs) was

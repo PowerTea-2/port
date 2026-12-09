@@ -9,6 +9,7 @@ pub mod emerge_guard;
 pub mod entry;
 pub mod errors;
 pub mod extras;
+pub mod index;
 pub mod exitcode;
 pub mod jsonout;
 pub mod maint;

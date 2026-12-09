@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- port's package index (`/var/cache/port/index.bin`): every package of every repository with its
+  versions, slots, keywords, IUSE and installability (keywords, masks, unmasks), built natively from
+  the metadata caches in 0.1–0.7 s. `search`, `info`, `updates`, name resolution and the dashboard read
+  it instead of eix (milliseconds). Rebuilt after every sync; `sudo port index`, `port index --status`.
+  `[paths] index` (`""` = off), `[paths] edb_dep`.
+- Fast mode, opt-in (`--fast`, or "Use fast version?" in the menus):
+  - `port sync --fast`: eix-update runs in the background; offers to switch gentoo to git.
+  - `port sync --to-git` / `--to-rsync`: gentoo from rsync to a shallow, signature-verified clone of
+    the official git mirror (the rsync tree is kept aside and restored on failure), and back.
+  - `port update --fast`: the index picks the packages with a newer version; one targeted
+    `emerge --update --oneshot` instead of resolving @world. No dependency cleanup.
+  - Installs and updates: `--dynamic-deps=n` and parallel builds (`--jobs`, `--load-average`).
+
+### Changed
+- Fuzzy matching and vdb listing no longer allocate per comparison; resolving names against large
+  candidate lists is no longer quadratic.
+
 ## 0.5.0 (2026-12-06)
 
 ### Security

@@ -547,9 +547,7 @@ pub fn flags_of(ctx: &Ctx, cp: &str) -> Result<(Vec<Flag>, bool)> {
             None,
         ),
         None => {
-            if ctx.exec.which("eix").is_none() {
-                return Err(PortError::Precondition(format!("{cp} is not installed, and app-portage/eix is needed to read its USE flags")).into());
-            }
+            let src = crate::commands::lookup(ctx).map_err(|_| PortError::Precondition(format!("{cp} is not installed, and app-portage/eix (or port's index: sudo port index) is needed to read its USE flags")))?;
             use crate::resolver::{PackageSource, SearchMode};
             use crate::scheduler::{run_all, Class, Job};
             // The eix lookup and the global USE (portageq, ~170 ms of Python start-up) run together.
@@ -558,7 +556,7 @@ pub fn flags_of(ctx: &Ctx, cp: &str) -> Result<(Vec<Flag>, bool)> {
                 Use(Option<Vec<String>>),
             }
             let mut got = run_all(vec![
-                Job::new("eix", Class::ReadOnly, || Got::Eix(crate::resolver::eix::EixSource { exec: &ctx.exec }.search(cp, SearchMode::Atom))),
+                Job::new("eix", Class::ReadOnly, || Got::Eix(src.search(cp, SearchMode::Atom))),
                 Job::new("portageq USE", Class::ReadOnly, || {
                     Got::Use(crate::backend::portageq::envvars(&ctx.exec, &["USE"]).ok().and_then(|m| m.get("USE").map(|u| u.split_whitespace().map(String::from).collect())))
                 }),

@@ -255,6 +255,10 @@ pub struct PathsConfig {
     pub run_dir: PathBuf,
     /// Where port keeps its own state (rebuild journal). Default: $XDG_STATE_HOME/port
     pub state_dir: Option<PathBuf>,
+    /// port's package index (written by root, read by everyone); `""` turns it off.
+    pub index: Option<PathBuf>,
+    /// Portage's generated metadata for repositories without a metadata cache.
+    pub edb_dep: PathBuf,
 }
 
 impl PathsConfig {
@@ -283,6 +287,9 @@ impl Default for PathsConfig {
             src_dir: "/usr/src".into(),
             run_dir: "/run/port".into(),
             state_dir: None,
+            // test builds: only where a test asks for one, never the real file
+            index: if cfg!(feature = "test-shims") { None } else { Some("/var/cache/port/index.bin".into()) },
+            edb_dep: "/var/cache/edb/dep".into(),
         }
     }
 }
@@ -448,6 +455,9 @@ impl Config {
         #[cfg(feature = "test-shims")]
         if let Some(d) = std::env::var_os("PORT_TEST_STATE_DIR") {
             cfg.paths.state_dir = Some(d.into());
+        }
+        if cfg.paths.index.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            cfg.paths.index = None;
         }
         Ok(cfg)
     }

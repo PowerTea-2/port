@@ -26,25 +26,34 @@ fn tree_packages(repo: &Path, out: &mut BTreeSet<String>) {
 
 /// Completion candidates for `prefix`: bare names and `cat/pkg` that start with it.
 pub fn package_names(cfg: &Config, installed_only: bool, prefix: &str) -> Vec<String> {
-    let mut all: BTreeSet<String> = crate::backend::vdb::scan_names(&cfg.paths.vdb).iter().map(|p| p.atom()).collect();
-    if !installed_only {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let bare = !prefix.contains('/');
+    let mut add = |cp: &str| {
+        if cp.starts_with(prefix) {
+            out.insert(cp.to_string());
+        }
+        if let Some((_, name)) = cp.split_once('/').filter(|(_, n)| bare && n.starts_with(prefix)) {
+            out.insert(name.to_string());
+        }
+    };
+    for p in crate::backend::vdb::scan_names(&cfg.paths.vdb) {
+        add(&p.atom());
+    }
+    if installed_only {
+        return out.into_iter().collect();
+    }
+    // port's index lists every package in one read; read-only here (never rebuilt on <Tab>)
+    if let Some(l) = cfg.paths.index.as_ref().and_then(|p| crate::index::Loaded::open(p)) {
+        l.names().for_each(&mut add);
+    } else {
+        let mut all = BTreeSet::new();
         let portage = cfg.paths.etc_dir.join("portage");
         for r in crate::backend::repos::load(Path::new(crate::backend::repos::DEFAULTS), &portage) {
             if let Some(loc) = r.location {
                 tree_packages(&loc, &mut all);
             }
         }
-    }
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    for cp in &all {
-        if cp.starts_with(prefix) {
-            out.insert(cp.clone());
-        }
-        if !prefix.contains('/') {
-            if let Some((_, name)) = cp.split_once('/').filter(|(_, n)| n.starts_with(prefix)) {
-                out.insert(name.to_string());
-            }
-        }
+        all.iter().for_each(|cp| add(cp));
     }
     out.into_iter().collect()
 }
