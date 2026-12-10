@@ -47,6 +47,19 @@ fn newest_installable_version_that_is_not_installed() {
 }
 
 #[test]
+fn installed_newest_or_newer_is_no_update() {
+    // regression: the newest installed version was skipped and an older one offered as an "update"
+    let mut c = parse_xml(XML);
+    for x in c.iter_mut() {
+        x.installed = match x.name.as_str() {
+            "vim" => vec!["9.1.0".into()],        // the newest installable one
+            _ => vec!["3.14.0".into()],           // newer than anything installable
+        };
+    }
+    assert_eq!(updates_from(&c), vec![]);
+}
+
+#[test]
 fn updates_runs_one_read_only_eix_call() {
     let d = tempfile::tempdir().unwrap();
     let bin = d.path().join("bin");

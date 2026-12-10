@@ -22,14 +22,18 @@ echo "  cold build (no index): $(ms "$PORT" --no-tui index) ms"
 echo "  rebuild:               $(ms "$PORT" --no-tui index) ms"
 "$PORT" --no-tui index --status | sed 's/^/  /'
 echo
-echo "== lookups (median of 9, ms)        eix    port(user)"
+echo "== lookups (median of 9, ms; both as root, same way)      eix   port"
+printf '  %-48s %5s %5s\n' "process start (eix --version / port --version)" "$(med eix --version)" "$(med "$PORT" --version)"
 for q in vim python zzz; do
-	printf '  search %-24s %6s %6s\n' "$q" "$(med eix -s "$q")" "$(med as_user "$PORT" --no-tui search "$q")"
+	printf '  %-48s %5s %5s\n' "search $q" "$(med eix -s "$q")" "$(med "$PORT" --no-tui search "$q")"
 done
-printf '  %-31s %6s %6s\n' "info app-editors/vim" "$(med eix -e vim)" "$(med as_user "$PORT" --no-tui info app-editors/vim)"
-printf '  %-31s %6s %6s\n' "updates (eix -u)" "$(med eix -u)" "$(med as_user "$PORT" --no-tui updates)"
-echo "  port updates:"
-as_user "$PORT" --no-tui updates | sed 's/^/    /' | head -25
+printf '  %-48s %5s %5s\n' "info app-editors/vim (eix -e vim)" "$(med eix -e vim)" "$(med "$PORT" --no-tui info app-editors/vim)"
+printf '  %-48s %5s %5s\n' "updates (eix -u)" "$(med eix -u)" "$(med "$PORT" --no-tui updates)"
+echo "  as $user (reads the same index): $(as_user "$PORT" --no-tui search vim 2>&1 | grep -c '/') lines for search vim"
+echo "  port updates (should match eix -u; 'emerge -puDN' decides):"
+"$PORT" --no-tui updates | sed 's/^/    /' | head -25
+echo "  eix -u:"
+eix -u --only-names 2>/dev/null | sed 's/^/    /' | head -25
 echo
 echo "== resolution (one run each, ms)"
 echo "  emerge -puDN @world:         $(ms emerge --pretend --update --deep --newuse @world)"

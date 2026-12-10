@@ -185,3 +185,25 @@ fn fast_update_runs_one_targeted_emerge() {
     assert!(args.trim_end().ends_with("app-editors/vim:0"), "only the package with a newer version: {args}");
     assert!(!args.contains("@world"));
 }
+
+#[test]
+fn port_updates_from_the_index_never_offers_older_versions() {
+    let (d, inp) = system();
+    let (h, pkgs) = index::build(&inp, "amd64", "amd64");
+    let path = d.path().join("index.bin");
+    index::save(&path, &h, &pkgs).unwrap();
+    let l = Loaded::open(&path).unwrap();
+    let list = |inst: &[(&str, &str, &str, &str)]| port_cli::commands::index_updates(&l, &installed(inst)).into_iter().map(|u| (u.package, u.installed.join(","), u.available)).collect::<Vec<_>>();
+    // newest installed (also a ~arch one newer than anything installable): nothing to offer
+    assert!(list(&[("app-editors", "vim", "9.1.0", "0"), ("app-editors", "vim-core", "9.1.0", "0"), ("gui-wm", "hyprland", "0.51.0", "0")]).is_empty());
+    assert!(list(&[("app-editors", "vim", "9.2.0", "0")]).is_empty());
+    assert_eq!(list(&[("app-editors", "vim", "9.0.0", "0")]), [("app-editors/vim".to_string(), "9.0.0".to_string(), "9.1.0".to_string())]);
+    // two slots installed, each newest in its slot: nothing; the slot is named when it matters
+    assert!(list(&[("dev-lang", "python", "3.12.4", "3.12"), ("dev-lang", "python", "3.13.0", "3.13")]).is_empty());
+    w(d.path(), "gentoo/metadata/md5-cache/dev-lang/python-3.12.5", "KEYWORDS=amd64\nSLOT=3.12\n");
+    let (h, pkgs) = index::build(&inp, "amd64", "amd64");
+    index::save(&path, &h, &pkgs).unwrap();
+    let l = Loaded::open(&path).unwrap();
+    let got: Vec<_> = port_cli::commands::index_updates(&l, &installed(&[("dev-lang", "python", "3.12.4", "3.12"), ("dev-lang", "python", "3.13.0", "3.13")])).into_iter().map(|u| u.package).collect();
+    assert_eq!(got, ["dev-lang/python:3.12"]);
+}

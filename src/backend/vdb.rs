@@ -73,6 +73,15 @@ pub fn read_var(pkg_dir: &Path, name: &str) -> Option<String> {
 /// Installed packages from directory names only (category, name, version): no file inside is
 /// read, so slot and repository are empty. For lookups that need names and versions only.
 pub fn scan_names(vdb: &Path) -> Vec<InstalledPkg> {
+    walk(vdb, false)
+}
+
+/// `scan_names` plus each package's SLOT (one small read each; no other file).
+pub fn scan_slots(vdb: &Path) -> Vec<InstalledPkg> {
+    walk(vdb, true)
+}
+
+fn walk(vdb: &Path, slots: bool) -> Vec<InstalledPkg> {
     // same walk as `instances`, without building a path and a "cat/pf" string per package
     let mut out = Vec::new();
     for cat in std::fs::read_dir(vdb).into_iter().flatten().flatten() {
@@ -85,7 +94,8 @@ pub fn scan_names(vdb: &Path) -> Vec<InstalledPkg> {
                 continue;
             }
             if let Some((name, version)) = split_pf(pf) {
-                out.push(InstalledPkg { category: c.to_string(), name, version, slot: String::new(), repo: String::new() });
+                let slot = if slots { read_var(&p.path(), "SLOT").map(|s| s.split('/').next().unwrap_or("").to_string()).unwrap_or_default() } else { String::new() };
+                out.push(InstalledPkg { category: c.to_string(), name, version, slot, repo: String::new() });
             }
         }
     }

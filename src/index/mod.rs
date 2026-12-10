@@ -720,12 +720,3 @@ pub fn update_targets(l: &Loaded, installed: &[crate::backend::vdb::InstalledPkg
     }
     out
 }
-
-/// Installed packages as candidates with every version the index knows (for `port updates`).
-pub fn installed_candidates(l: &Loaded, installed: &[crate::backend::vdb::InstalledPkg]) -> Vec<Candidate> {
-    let mut cps: Vec<String> = installed.iter().map(|p| p.atom()).collect();
-    cps.dedup();
-    let mut out: Vec<Candidate> = cps.iter().filter_map(|cp| l.find(cp)).filter_map(|i| l.candidate(i)).collect();
-    crate::resolver::fill_installed(&mut out, installed);
-    out
-}

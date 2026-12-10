@@ -571,15 +571,34 @@ pub struct Update {
     pub available: String,
 }
 
-/// From `eix -u` candidates (installed versions filled in): the newest installable version that is
-/// not installed, per package. Packages where that cannot be named are left out.
+/// From `eix -u` candidates (installed versions filled in): the newest installable version, per
+/// package, when it is newer than every installed one. Packages where that cannot be named are left out.
 pub fn updates_from(cands: &[crate::backend::eix::Candidate]) -> Vec<Update> {
     use crate::backend::eix::Visibility;
+    use crate::index::version::vercmp;
     cands
         .iter()
         .filter_map(|c| {
-            let v = c.versions.iter().rev().find(|v| v.visibility() == Visibility::Visible && !c.installed.contains(&v.id))?;
-            Some(Update { package: c.atom(), installed: c.installed.clone(), available: v.id.clone() })
+            let v = c.versions.iter().rev().find(|v| v.visibility() == Visibility::Visible)?;
+            let newer = c.installed.iter().all(|i| vercmp(&v.id, i).is_gt());
+            newer.then(|| Update { package: c.atom(), installed: c.installed.clone(), available: v.id.clone() })
+        })
+        .collect()
+}
+
+/// From port's index, per installed slot (see `index::update_targets`). The slot is named only
+/// when more than one slot of the package is installed.
+pub fn index_updates(l: &crate::index::Loaded, installed: &[vdb::InstalledPkg]) -> Vec<Update> {
+    let mut slots: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for p in installed {
+        *slots.entry(p.atom()).or_default() += 1;
+    }
+    crate::index::update_targets(l, installed, &[])
+        .into_iter()
+        .map(|t| {
+            let cp = t.atom.split(':').next().unwrap_or(&t.atom).to_string();
+            let package = if slots.get(&cp).is_some_and(|n| *n > 1) { t.atom } else { cp };
+            Update { package, installed: vec![t.installed], available: t.available }
         })
         .collect()
 }
@@ -588,9 +607,9 @@ pub fn updates_from(cands: &[crate::backend::eix::Candidate]) -> Vec<Update> {
 /// (a few ms), else from one `eix -u`.
 pub fn update_list(ctx: &Ctx) -> Result<Vec<Update>> {
     let vdb_path = ctx.cfg.paths.vdb.clone();
-    let scan = std::thread::spawn(move || vdb::scan_names(&vdb_path));
+    let scan = std::thread::spawn(move || vdb::scan_slots(&vdb_path));
     if let Some(l) = crate::index::open_fresh(&ctx.cfg, &ctx.exec, ctx.euid) {
-        return Ok(updates_from(&crate::index::installed_candidates(&l, &scan.join().unwrap_or_default())));
+        return Ok(index_updates(&l, &scan.join().unwrap_or_default()));
     }
     eix_ready(ctx)?;
     stale_warning(ctx);
