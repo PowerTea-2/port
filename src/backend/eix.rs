@@ -329,17 +329,27 @@ pub fn summarize_update(lines: &[String]) -> Vec<String> {
 
 /// True when a Portage postsync hook (as installed by eix) runs eix-update after each sync.
 pub fn sync_hook_runs_eix(portage_dir: &Path) -> bool {
-    ["postsync.d", "repo.postsync.d"].iter().any(|d| {
-        std::fs::read_dir(portage_dir.join(d)).into_iter().flatten().flatten().any(|e| {
+    !sync_hooks(portage_dir).is_empty()
+}
+
+/// The executable postsync hooks that run eix-update (by name or content).
+pub fn sync_hooks(portage_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for d in ["postsync.d", "repo.postsync.d"] {
+        for e in std::fs::read_dir(portage_dir.join(d)).into_iter().flatten().flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_lowercase();
             let exec = std::fs::metadata(&p).is_ok_and(|m| {
                 use std::os::unix::fs::PermissionsExt;
                 m.is_file() && m.permissions().mode() & 0o111 != 0
             });
-            exec && (name.contains("eix") || std::fs::read_to_string(&p).is_ok_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && (l.contains("eix-update") || l.contains("eix-postsync")))))
-        })
-    })
+            if exec && (name.contains("eix") || std::fs::read_to_string(&p).is_ok_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && (l.contains("eix-update") || l.contains("eix-postsync"))))) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]

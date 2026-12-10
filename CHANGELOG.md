@@ -9,7 +9,8 @@
   it instead of eix (milliseconds); `port updates` compares per installed slot. Rebuilt after every sync; `sudo port index`, `port index --status`.
   `[paths] index` (`""` = off), `[paths] edb_dep`.
 - Fast mode, opt-in (`--fast`, or "Use fast version?" in the menus):
-  - `port sync --fast`: eix-update runs in the background; offers to switch gentoo to git.
+  - `port sync --fast`: repositories synced in parallel (`emerge --sync --jobs`), eix-update in the
+    background; offers once each to switch gentoo to git and to switch off an eix postsync hook.
   - `port sync --to-git` / `--to-rsync`: gentoo from rsync to a shallow, signature-verified clone of
     the official git mirror (the rsync tree is kept aside and restored on failure), and back.
   - `port update --fast`: the index picks the packages with a newer version; one targeted

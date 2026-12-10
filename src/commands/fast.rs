@@ -242,18 +242,80 @@ pub(crate) fn background_eix(ctx: &Ctx) {
     }
 }
 
+fn declined_file(ctx: &Ctx) -> PathBuf {
+    ctx.cfg.paths.state_dir_or_default().join("fast-declined")
+}
+
+/// An offer the user turned down once is not repeated (delete the state file to be asked again).
+fn declined(ctx: &Ctx, key: &str) -> bool {
+    std::fs::read_to_string(declined_file(ctx)).is_ok_and(|t| t.lines().any(|l| l.trim() == key))
+}
+
+fn remember_declined(ctx: &Ctx, key: &str) {
+    use std::io::Write;
+    let f = declined_file(ctx);
+    let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new("/")));
+    if let Ok(mut h) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(h, "{key}");
+    }
+}
+
+/// Asks once; a "no" is remembered.
+fn offer(ctx: &Ctx, p: &mut dyn Prompter, key: &str, question: &str) -> Result<bool> {
+    if declined(ctx, key) {
+        return Ok(false);
+    }
+    let y = yes(p, question)?;
+    if !y {
+        remember_declined(ctx, key);
+        println!("(Not asked again; to be asked again, remove {}.)", declined_file(ctx).display());
+    }
+    Ok(y)
+}
+
+/// Removes the execute bits of `hooks`: Portage runs only executable postsync hooks.
+pub fn disable_hooks(hooks: &[PathBuf]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut errs = Vec::new();
+    for h in hooks {
+        let r = std::fs::metadata(h).and_then(|m| std::fs::set_permissions(h, std::fs::Permissions::from_mode(m.permissions().mode() & !0o111)));
+        if let Err(e) = r {
+            errs.push(format!("{}: {e}", h.display()));
+        }
+    }
+    errs
+}
+
+/// How many repositories a sync touches (for `--jobs`).
+fn synced_repos(ctx: &Ctx) -> usize {
+    crate::backend::repos::synced_names(Path::new(crate::backend::repos::DEFAULTS), &portage_dir(ctx)).len()
+}
+
 /// `port sync --fast`.
 pub fn cmd_sync_fast(ctx: &Ctx, p: &mut dyn Prompter) -> Result<i32> {
-    if ctx.euid == 0 && !dry_run() && gentoo_here(ctx).is_some_and(|(k, _)| k == "rsync") {
-        println!("gentoo syncs with rsync: most of a sync is comparing and verifying the whole tree.");
-        if yes(p, "Switch it to git (one-time download; undo: sudo port sync --to-rsync)? [y/N] ")? {
-            let c = cmd_to_git(ctx, p, false)?;
-            if c != 0 {
-                return Ok(c);
+    if ctx.euid == 0 && !dry_run() {
+        if gentoo_here(ctx).is_some_and(|(k, _)| k == "rsync") {
+            println!("gentoo syncs with rsync: most of a sync is comparing and verifying the whole tree.");
+            if offer(ctx, p, "git", "Switch it to git (one-time download; undo: sudo port sync --to-rsync)? [y/N] ")? {
+                let c = cmd_to_git(ctx, p, false)?;
+                if c != 0 {
+                    return Ok(c);
+                }
+            }
+        }
+        let hooks = crate::backend::eix::sync_hooks(&portage_dir(ctx));
+        if !hooks.is_empty() && ctx.exec.which("eix-update").is_some() {
+            let names: Vec<String> = hooks.iter().map(|h| h.display().to_string()).collect();
+            println!("The postsync hook {} runs eix-update inside every sync, which waits for it (seconds).", names.join(", "));
+            println!("Without it, port refreshes eix itself: in the background after fast syncs, as a step after normal ones.");
+            if offer(ctx, p, "eix-hook", &format!("Switch the hook off (undo: sudo chmod +x {})? [y/N] ", names.join(" ")))? {
+                for e in disable_hooks(&hooks) {
+                    eprintln!("port: {e}");
+                }
             }
         }
     }
-    let code = run_workflow(ctx, &update::build_sync(&ctx.cfg, &update_tools(ctx), false))?;
+    let code = run_workflow(ctx, &update::build_sync_fast(&ctx.cfg, synced_repos(ctx)))?;
     refresh_index(ctx);
     background_eix(ctx);
     Ok(code)

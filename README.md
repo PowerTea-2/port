@@ -640,10 +640,14 @@ memory; changed repositories make root rebuild it and make a user fall back to e
 Opt-in, for when speed matters more than port's usual thoroughness. The menus ask "Use fast version?"
 for update, install and sync.
 
-- **`port sync --fast`** does not wait for `eix-update` (it runs in the background at low priority;
-  port reads its own index meanwhile) and refreshes port's index. When gentoo syncs with rsync, most of
-  the time goes into comparing and verifying the whole tree (about 45 s on a typical machine); fast mode
-  offers to switch it to git once.
+- **`port sync --fast`** runs `emerge --sync --jobs=<repositories>`: Portage's own scheduler syncs the
+  repositories in parallel (masters first, postsync hooks once at the end; a Portage without it ignores
+  `--jobs`). It does not wait for `eix-update` (background, low priority; port reads its own index
+  meanwhile) and refreshes port's index. It offers, once each (a "no" is remembered in
+  `fast-declined` in the state dir): switching gentoo from rsync to git (rsync compares and verifies the
+  whole tree: about 45 s of a 50 s sync on a typical machine), and switching off an eix postsync hook,
+  which makes every sync wait for eix-update (it removes the hook's execute bit; undo with `chmod +x`).
+  Measured: 48–51 s → 9.8 s with git, before the hook and parallel changes.
 - **`sudo port sync --to-git`** writes `/etc/portage/repos.conf/zz-port-gentoo-git.conf` (`sync-type =
   git`, the official `gentoo-mirror` repository, depth 1, signed commits verified when
   `sec-keys/openpgp-keys-gentoo-release` is installed), moves the rsync tree aside, clones once and puts

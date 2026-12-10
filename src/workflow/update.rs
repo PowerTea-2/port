@@ -124,6 +124,23 @@ pub fn build_sync(cfg: &Config, tools: &Tools, eix: bool) -> Workflow {
     wf
 }
 
+/// Fast sync: the same repositories (`emerge --sync` syncs those `emaint sync --auto` does), up to
+/// `jobs` at a time through Portage's own sync scheduler (masters before the repositories that use
+/// them; postsync hooks once at the end). A Portage that does not schedule syncs in parallel
+/// ignores `--jobs` and syncs them one by one.
+pub fn build_sync_fast(cfg: &Config, jobs: usize) -> Workflow {
+    let mut args = vec!["--sync".to_string()];
+    if jobs > 1 {
+        args.push(format!("--jobs={jobs}"));
+    }
+    Workflow {
+        name: "Sync".into(),
+        invocation: "sync --fast".into(),
+        steps: vec![CommandStep::new(SYNC, "emerge", args).root().mode(RunMode::Summarized)],
+        stop_on_failure: cfg.behavior.stop_on_failure,
+    }
+}
+
 /// Seconds since the least recently synced repository (of those `emaint sync --auto` syncs) was
 /// synced, from emerge.log. None when unknown.
 pub fn sync_age(cfg: &Config) -> Option<u64> {

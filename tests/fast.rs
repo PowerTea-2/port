@@ -2,7 +2,7 @@
 //! build options, the fast workflows.
 mod common;
 use common::*;
-use port_cli::commands::{cmd_to_git, cmd_to_rsync, Ctx, GIT_CONF};
+use port_cli::commands::{cmd_sync_fast, cmd_to_git, cmd_to_rsync, Ctx, GIT_CONF};
 use port_cli::config::Config;
 use port_cli::runner::executor::Executor;
 use port_cli::workflow::update::{self, Jobs, Tools, UpdateOptions};
@@ -147,8 +147,38 @@ fn fast_workflows() {
     let tools = Tools { emaint: true, eix_by_sync_hook: false };
     assert_eq!(update::build_sync(&cfg, &tools, true).steps.len(), 2);
     assert_eq!(update::build_sync(&cfg, &tools, false).steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [update::SYNC]);
+    // fast: Portage's scheduler, one job per repository
+    let f = update::build_sync_fast(&cfg, 5);
+    assert_eq!((f.steps.len(), f.steps[0].program.as_str(), f.steps[0].arguments.clone()), (1, "emerge", vec!["--sync".to_string(), "--jobs=5".to_string()]));
+    assert_eq!(update::build_sync_fast(&cfg, 1).steps[0].arguments, ["--sync"]);
     // install: same options
     let o = port_cli::workflow::install::InstallOptions { fast: Some(j), ..Default::default() };
     let a = port_cli::workflow::install::build_with(&["a/b".into()], &cfg, &o).steps[0].arguments.clone();
     assert!(a.iter().any(|x| x == "--jobs=2") && a.iter().any(|x| x == "--dynamic-deps=n"), "{a:?}");
+}
+
+#[test]
+fn fast_sync_offers_once_and_turns_the_eix_hook_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sys::new(true);
+    let hook = s.p("etc/portage/postsync.d/50-eix");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\neix-update\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&s.p("bin"), "eix-update", "exit 0");
+    write_script(&s.p("bin"), "emerge", &format!("echo \"$@\" >> '{}/emerge.args'", s.d.path().display()));
+    let ctx = s.ctx();
+    // git: no; hook: yes
+    let mut a = answers(&["n", "y"]);
+    assert_eq!(cmd_sync_fast(&ctx, &mut a).unwrap(), 0);
+    assert_eq!(a.1.iter().filter(|q| q.contains("[y/N]")).count(), 2, "{:?}", a.1);
+    assert_eq!(std::fs::metadata(&hook).unwrap().permissions().mode() & 0o111, 0, "hook no longer executable");
+    assert!(!port_cli::backend::eix::sync_hook_runs_eix(&s.p("etc/portage")));
+    assert!(read(&s.p("emerge.args")).starts_with("--sync"), "Portage's own sync, not emaint");
+    assert!(!s.conf().exists(), "declined: gentoo stays on rsync");
+    // next time: nothing is asked (the git offer was declined, the hook is off)
+    let mut b = answers(&[]);
+    assert_eq!(cmd_sync_fast(&ctx, &mut b).unwrap(), 0);
+    assert!(!b.1.iter().any(|q| q.contains("[y/N]")), "{:?}", b.1);
+    assert_eq!(read(&s.p("emerge.args")).lines().count(), 2);
 }
