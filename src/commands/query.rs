@@ -593,8 +593,10 @@ pub fn index_updates(l: &crate::index::Loaded, installed: &[vdb::InstalledPkg]) 
     for p in installed {
         *slots.entry(p.atom()).or_default() += 1;
     }
-    crate::index::update_targets(l, installed, &[])
+    use crate::index::Why;
+    crate::index::update_targets(l, installed, &[], None)
         .into_iter()
+        .filter(|t| matches!(t.why, Why::Newer | Why::Unverified | Why::SlotMoved))
         .map(|t| {
             let cp = t.atom.split(':').next().unwrap_or(&t.atom).to_string();
             let package = if slots.get(&cp).is_some_and(|n| *n > 1) { t.atom } else { cp };

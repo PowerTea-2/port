@@ -81,6 +81,54 @@ pub fn scan_slots(vdb: &Path) -> Vec<InstalledPkg> {
     walk(vdb, true)
 }
 
+/// Installed packages with SLOT and repository, plus each one's recorded IUSE by `cat/pf`
+/// (absent when the entry has neither IUSE nor USE)
+/// (`port update --fast`). The three small reads per package run on several threads.
+pub fn scan_with_iuse(vdb: &Path) -> (Vec<InstalledPkg>, std::collections::HashMap<String, String>) {
+    let mut dirs: Vec<(String, String, String, std::path::PathBuf)> = Vec::new();
+    for cat in std::fs::read_dir(vdb).into_iter().flatten().flatten() {
+        let c = cat.file_name();
+        let Some(c) = c.to_str().filter(|c| !c.starts_with('.')) else { continue };
+        for p in std::fs::read_dir(cat.path()).into_iter().flatten().flatten() {
+            let pf = p.file_name();
+            let Some(pf) = pf.to_str().filter(|pf| !pf.starts_with('.') && !pf.starts_with("-MERGING-")) else { continue };
+            if !p.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Some((name, version)) = split_pf(pf) {
+                dirs.push((c.to_string(), name, version, p.path()));
+            }
+        }
+    }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let chunk = dirs.len().div_ceil(workers).max(1);
+    let read = |d: &[(String, String, String, std::path::PathBuf)]| -> Vec<(InstalledPkg, Option<String>)> {
+        d.iter()
+            .map(|(c, n, v, path)| {
+                let slot = read_var(path, "SLOT").map(|s| s.split('/').next().unwrap_or("").to_string()).unwrap_or_default();
+                let pkg = InstalledPkg { category: c.clone(), name: n.clone(), version: v.clone(), slot, repo: read_var(path, "repository").unwrap_or_default() };
+                // no IUSE file: empty IUSE, unless USE is missing too (not a complete entry)
+                let iuse = read_var(path, "IUSE").or_else(|| path.join("USE").is_file().then(String::new));
+                (pkg, iuse)
+            })
+            .collect()
+    };
+    let parts: Vec<Vec<(InstalledPkg, Option<String>)>> = std::thread::scope(|s| {
+        let hs: Vec<_> = dirs.chunks(chunk).map(|d| s.spawn(move || read(d))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut iuse = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(dirs.len());
+    for (p, i) in parts.into_iter().flatten() {
+        if let Some(i) = i {
+            iuse.insert(format!("{}/{}-{}", p.category, p.name, p.version), i);
+        }
+        out.push(p);
+    }
+    out.sort_by(|a, b| atom_cmp(a, b).then_with(|| a.version.cmp(&b.version)));
+    (out, iuse)
+}
+
 fn walk(vdb: &Path, slots: bool) -> Vec<InstalledPkg> {
     // same walk as `instances`, without building a path and a "cat/pf" string per package
     let mut out = Vec::new();

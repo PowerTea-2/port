@@ -13,8 +13,14 @@
     background; offers once each to switch gentoo to git and to switch off an eix postsync hook.
   - `port sync --to-git` / `--to-rsync`: gentoo from rsync to a shallow, signature-verified clone of
     the official git mirror (the rsync tree is kept aside and restored on failure), and back.
-  - `port update --fast`: the index picks the packages with a newer version; one targeted
-    `emerge --update --oneshot` instead of resolving @world. No dependency cleanup.
+  - `port update --fast`: every installed package is checked; one targeted
+    `emerge --update --oneshot` instead of resolving @world. Targets, grouped by reason with their
+    repository: newer version; newer overlay version whose keywords only Portage can tell (no metadata
+    cache); moved slot; new slot of a @world entry; masked installed version; USE rebuilds as
+    `--newuse`/`--changed-use` decide them, computed by Portage's own USE code in parallel workers
+    (IUSE-only comparison when Portage's Python modules are unavailable). Then how each repository was
+    read and how many installed packages come from it. No dependency cleanup.
+    `contrib/compare-update.sh` diffs it against `emerge -pvuDN @world`.
   - Installs and updates: `--dynamic-deps=n` and parallel builds (`--jobs`, `--load-average`).
 
 ### Changed

@@ -8,4 +8,5 @@ pub mod optional;
 pub mod portageq;
 pub mod profile;
 pub mod repos;
+pub mod usecheck;
 pub mod vdb;

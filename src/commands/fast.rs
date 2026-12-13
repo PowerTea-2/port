@@ -337,12 +337,85 @@ pub fn full_update_age_days(ctx: &Ctx) -> Option<u64> {
 }
 
 fn fast_note(ctx: &Ctx) {
-    println!("\nFast update: newer versions only. Not covered: rebuilds for USE changes of packages without a new version, dependency cleanup.");
+    println!("\nFast update: newer versions, slot moves, masked versions and USE rebuilds, per installed package. Not covered: dependency cleanup (depclean).");
     match full_update_age_days(ctx) {
         Some(d) if d < FULL_UPDATE_DAYS => println!("Last full update: {} ago.", if d == 0 { "today".to_string() } else { format!("{d} day(s)") }),
         Some(d) => println!("Last full update: {d} days ago. Run a full one now and then: sudo port update"),
         None => println!("Run a full update now and then: sudo port update"),
     }
+}
+
+/// Adds Portage's USE rebuilds (for installed packages not already a target).
+pub fn add_rebuilds(targets: &mut Vec<crate::index::Target>, installed: &[vdb::InstalledPkg], rebuilds: &[crate::backend::usecheck::Rebuild]) {
+    let by_cpf: std::collections::HashMap<String, &vdb::InstalledPkg> = installed.iter().map(|p| (format!("{}/{}-{}", p.category, p.name, p.version), p)).collect();
+    for r in rebuilds {
+        let Some(p) = by_cpf.get(&r.cpf) else { continue };
+        let atom = if p.slot.is_empty() { p.atom() } else { format!("{}:{}", p.atom(), p.slot) };
+        if targets.iter().any(|t| t.atom == atom || t.atom == p.atom()) {
+            continue;
+        }
+        targets.push(crate::index::Target { atom, installed: p.version.clone(), available: p.version.clone(), repo: p.repo.clone(), why: crate::index::Why::UseFlags, detail: r.detail() });
+    }
+}
+
+/// The targets grouped by reason, each line naming the repository the version comes from.
+pub fn target_lines(targets: &[crate::index::Target]) -> Vec<String> {
+    use crate::index::Why;
+    let mut out = Vec::new();
+    let aw = targets.iter().map(|t| t.atom.len()).max().unwrap_or(0);
+    let rw = targets.iter().map(|t| t.repo.len()).max().unwrap_or(0);
+    for why in [Why::Newer, Why::Unverified, Why::SlotMoved, Why::NewSlot, Why::Masked, Why::UseFlags] {
+        let group: Vec<&crate::index::Target> = targets.iter().filter(|t| t.why == why).collect();
+        if group.is_empty() {
+            continue;
+        }
+        out.push(format!("  {} ({}):", why.label(), group.len()));
+        for t in group {
+            let change = match why {
+                Why::UseFlags => format!("{}  ({})", t.installed, t.detail),
+                Why::Masked => format!("{} (masked) -> best visible", t.installed),
+                _ => format!("{} -> {}", t.installed, t.available),
+            };
+            out.push(format!("    {:<aw$}  {:<rw$}  {change}", t.atom, t.repo));
+        }
+    }
+    out
+}
+
+/// How each repository was read, and how many installed packages came from each overlay.
+pub fn repo_lines(h: &crate::index::Header, installed: &[vdb::InstalledPkg]) -> Vec<String> {
+    let mut from: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for p in installed {
+        *from.entry(p.repo.as_str()).or_default() += 1;
+    }
+    let mut out = vec!["Repositories:".to_string()];
+    let w = h.repos.iter().map(String::len).max().unwrap_or(0);
+    for (i, r) in h.repos.iter().enumerate() {
+        let [cache, edb, text] = h.sources.get(i).copied().unwrap_or_default();
+        let how = match (cache, edb, text) {
+            (c, 0, 0) => format!("{c} versions from its metadata cache"),
+            (0, e, 0) => format!("{e} versions from Portage's cache"),
+            (c, e, t) => {
+                let mut parts = Vec::new();
+                if c > 0 {
+                    parts.push(format!("{c} from its metadata cache"));
+                }
+                if e > 0 {
+                    parts.push(format!("{e} from Portage's cache"));
+                }
+                parts.push(format!("{t} read from the ebuild (Portage checks keywords and slot)"));
+                format!("{} versions: {}", c + e + t, parts.join(", "))
+            }
+        };
+        let n = from.remove(r.as_str()).unwrap_or(0);
+        let inst = if n > 0 { format!("; {n} installed") } else { String::new() };
+        out.push(format!("  {r:<w$}  {how}{inst}"));
+    }
+    from.remove("");
+    for (r, n) in from {
+        out.push(format!("  {r:<w$}  not configured now: {n} installed package(s) left as they are"));
+    }
+    out
 }
 
 /// `port update --fast`.
@@ -372,13 +445,52 @@ pub fn cmd_update_fast(ctx: &Ctx, a: &UpdateArgs, p: &mut dyn Prompter) -> Resul
     let Some(l) = crate::index::open_fresh(&ctx.cfg, &ctx.exec, ctx.euid) else {
         return full("port's index is not up to date (sudo port index)");
     };
-    let installed = vdb::scan(&ctx.cfg.paths.vdb);
+    use crate::backend::usecheck;
+    let mode = if ctx.cfg.update.changed_use {
+        Some(usecheck::Mode::ChangedUse)
+    } else if ctx.cfg.update.newuse {
+        Some(usecheck::Mode::NewUse)
+    } else {
+        None
+    };
+    // Portage's USE comparison runs beside port's own checks
+    let check = mode.map(|m| {
+        let exec = ctx.exec.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            (usecheck::run(&exec, m, usecheck::workers()), t.elapsed())
+        })
+    });
+    let (installed, iuse) = vdb::scan_with_iuse(&ctx.cfg.paths.vdb);
     let world = read_world(ctx).unwrap_or_default();
-    let targets = crate::index::update_targets(&l, &installed, &world);
-    println!("Checked {} installed packages against port's index in {:.0} ms: {} with a newer version.", installed.len(), t.elapsed().as_secs_f64() * 1000.0, targets.len());
-    let w = targets.iter().map(|t| t.atom.len()).max().unwrap_or(0);
-    for t in &targets {
-        println!("  {:<w$}  {} -> {}", t.atom, t.installed, t.available);
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let checked = check.map(|h| h.join().unwrap_or_else(|_| (Err("crashed".into()), std::time::Duration::ZERO)));
+    let rebuilds = match &checked {
+        Some((Ok(r), _)) => Some(r.rebuilds.as_slice()),
+        _ => None,
+    };
+    // without Portage's answer, port compares IUSE itself (enabled flags are not computed)
+    let fallback = rebuilds.is_none() && mode == Some(usecheck::Mode::NewUse);
+    let mut targets = crate::index::update_targets(&l, &installed, &world, fallback.then_some(&iuse));
+    add_rebuilds(&mut targets, &installed, rebuilds.unwrap_or_default());
+    println!("Checked {} installed packages against port's index in {ms:.0} ms: {} to update.", installed.len(), targets.len());
+    match &checked {
+        Some((Ok(r), took)) => {
+            let gone = r.installed.saturating_sub(r.compared + r.failed);
+            println!("USE flags: Portage compared {} installed packages in {:.1} s ({} to rebuild; {gone} no longer in a repository).", r.compared, took.as_secs_f64(), r.rebuilds.len());
+            if r.failed > 0 {
+                println!("  {} could not be compared, e.g. {}", r.failed, r.errors.first().map_or("", String::as_str));
+            }
+        }
+        Some((Err(e), _)) if fallback => println!("USE flags: Portage's comparison did not run ({e}); IUSE changes compared by port, changed USE settings are not."),
+        Some((Err(e), _)) => println!("USE flags: Portage's comparison did not run ({e}); changed USE settings are not covered."),
+        None => {}
+    }
+    for line in target_lines(&targets) {
+        println!("{line}");
+    }
+    for line in repo_lines(&l.header, &installed) {
+        println!("{line}");
     }
     if targets.is_empty() {
         if !a.pretend {

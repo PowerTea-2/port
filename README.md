@@ -625,7 +625,9 @@ Under `sudo`, HOME may be your user's or root's; use `--config` or `PORT_CONFIG`
 description) plus whether each version is installable here: keywords against `ACCEPT_KEYWORDS` and
 `package.accept_keywords`, `package.mask` from the profiles, the repositories and `/etc/portage`, minus
 `package.unmask`. It is read from the metadata caches Portage already keeps (`metadata/md5-cache`, else
-`/var/cache/edb/dep`, else the ebuild's own assignments), on all CPUs: about 0.1–0.7 s for the whole tree.
+`/var/cache/edb/dep` while its `_mtime_` matches the ebuild, else the ebuild's own assignments: live
+`if`/`else` branches, quoted and multi-line values, `${PV}` and `$(ver_cut)`), on all CPUs: about
+0.1–0.7 s for the whole tree. Each version records which of the three it came from.
 `port search`, `info`, `updates`, `install` name resolution and the dashboard's update count read it
 directly (no eix, no Python): milliseconds instead of 50–250 ms.
 
@@ -654,12 +656,28 @@ for update, install and sync.
   everything back if the clone fails. Later syncs fetch only new commits (seconds). It refuses when
   `DISTDIR`/`PKGDIR` live inside the tree or `repos.conf` is a single file. `sudo port sync --to-rsync`
   undoes it.
-- **`sudo port update --fast`**: fast sync, then the index decides which installed packages have a
-  newer installable version in their slot (plus plain @world entries whose newest version is in a new
-  slot), and one `emerge --update --oneshot <those packages>` runs instead of resolving all of @world
+- **`sudo port update --fast`**: fast sync, then every installed package is checked and one
+  `emerge --update --oneshot [--newuse] <those packages>` runs instead of resolving all of @world
   (15 s → about 3 s of dependency calculation on a 1200-package system; nothing to update means no
-  emerge at all). Not covered: rebuilds for USE changes of packages without a new version, and
-  dependency cleanup. port says how long ago the last full `port update` was and suggests one after 7 days.
+  emerge at all). A package becomes a target, and the list says why and from which repository, for:
+  - *newer version*: a newer installable version in its slot;
+  - *newer version, keywords checked by Portage*: a newer version in an overlay without a metadata
+    cache whose cached entry is missing or outdated. port read it from the ebuild's text (keywords from
+    an eclass or a variable cannot be known that way), so it hands it to Portage, which decides;
+  - *moved to another slot*: nothing installable is left in the installed slot;
+  - *new slot of a @world package*: a plain @world entry whose newest version is in a slot not installed;
+  - *installed version is masked*: Portage replaces it with the best visible one;
+  - *USE flags changed*: what `--newuse` (or `--changed-use`) would rebuild. Portage itself compares
+    the flags each installed package was built with against its current USE (profile, `make.conf`,
+    `package.use`, forced and masked flags) and IUSE, in one Python process split over a few workers
+    (about a second). Without Portage's Python modules port compares IUSE only and says so.
+
+  Then one line per repository: how its versions were read (metadata cache, Portage's cache in
+  `/var/cache/edb/dep`, or the ebuild) and how many installed packages come from it; installed packages
+  from a repository that is no longer configured are listed and left alone. Not covered: dependency
+  cleanup. port says how long ago the last full `port update` was and suggests one after 7 days.
+  `sudo contrib/compare-update.sh` runs `emerge -pvuDN @world` and `port update --fast --pretend` and
+  lists what one would merge and the other would not.
 - **Installs and updates in fast mode** add `--dynamic-deps=n` (installed packages' dependencies as
   recorded when they were built) and parallel builds: `--jobs` (a quarter of the CPUs, at most one per
   8 GiB of RAM, 1–4) with `--load-average` = CPUs.

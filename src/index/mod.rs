@@ -16,7 +16,13 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use version::vercmp;
 
-const MAGIC: &[u8; 8] = b"PORTIDX1";
+const MAGIC: &[u8; 8] = b"PORTIDX2";
+
+/// Where a version's metadata came from: a repository's metadata cache, Portage's generated
+/// cache (`/var/cache/edb/dep`), or the ebuild's own text (keywords and slot may be wrong there).
+pub const SRC_CACHE: u8 = 0;
+pub const SRC_EDB: u8 = 1;
+pub const SRC_EBUILD: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ver {
@@ -28,6 +34,8 @@ pub struct Ver {
     pub iuse: String,
     /// `rules::VISIBLE`, `TESTING`, `NO_KEYWORD` or `MASKED`.
     pub vis: u8,
+    /// `SRC_CACHE`, `SRC_EDB` or `SRC_EBUILD`.
+    pub src: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -57,6 +65,9 @@ pub struct Header {
     pub accept_key: String,
     pub accept_keywords: String,
     pub arch: String,
+    /// Per repository (same order as `repos`): versions read from its metadata cache, from
+    /// Portage's generated cache (`/var/cache/edb/dep`), and from the ebuild text.
+    pub sources: Vec<[u32; 3]>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -166,13 +177,23 @@ pub fn config_fingerprint(inp: &Inputs) -> Vec<(String, u64)> {
 // building
 
 /// The five metadata keys the index keeps, from `KEY=value` lines (md5-cache, edb flat_hash).
-#[derive(Default)]
-struct Meta {
-    desc: String,
-    home: String,
-    iuse: String,
-    keywords: String,
-    slot: String,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub desc: String,
+    pub home: String,
+    pub iuse: String,
+    pub keywords: String,
+    pub slot: String,
+}
+
+/// Whether Portage's generated entry still describes the ebuild: its recorded `_mtime_`
+/// (seconds) matches the ebuild's, or, without one, it was written after the ebuild changed.
+pub fn edb_fresh(text: &str, entry: &Path, ebuild: &Path) -> bool {
+    let ebuild_ns = mtime(ebuild);
+    match text.lines().find_map(|l| l.strip_prefix("_mtime_=")).and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(secs) => secs == ebuild_ns / 1_000_000_000,
+        None => mtime(entry) >= ebuild_ns,
+    }
 }
 
 fn parse_meta(text: &str) -> Meta {
@@ -191,30 +212,165 @@ fn parse_meta(text: &str) -> Meta {
     m
 }
 
-/// The same keys from an ebuild's own single-line assignments, when no cache has it.
-fn parse_ebuild(text: &str) -> Meta {
+/// PMS version components of `v` with the separator before each (`ver_cut` semantics).
+fn ver_components(v: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut sep = String::new();
+    let mut cur = String::new();
+    let kind = |c: char| if c.is_ascii_digit() { 1 } else if c.is_ascii_alphabetic() { 2 } else { 0 };
+    for c in v.chars() {
+        let k = kind(c);
+        if k == 0 {
+            if !cur.is_empty() {
+                out.push((std::mem::take(&mut sep), std::mem::take(&mut cur)));
+            }
+            sep.push(c);
+        } else {
+            if !cur.is_empty() && kind(cur.chars().last().unwrap_or(c)) != k {
+                out.push((std::mem::take(&mut sep), std::mem::take(&mut cur)));
+            }
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push((sep, cur));
+    }
+    out
+}
+
+/// `ver_cut RANGE` of `v` (`N`, `N-M`, `N-`).
+pub fn ver_cut(range: &str, v: &str) -> Option<String> {
+    let c = ver_components(v);
+    let (a, b) = match range.split_once('-') {
+        Some((a, "")) => (a.parse::<usize>().ok()?, c.len()),
+        Some((a, b)) => (a.parse().ok()?, b.parse().ok()?),
+        None => (range.parse().ok()?, range.parse().ok()?),
+    };
+    let (a, b) = (a.max(1), b.min(c.len()));
+    if a > b {
+        return Some(String::new());
+    }
+    Some(c[a - 1..b].iter().enumerate().map(|(i, (s, x))| if i == 0 { x.clone() } else { format!("{s}{x}") }).collect())
+}
+
+/// Expands what a value commonly uses (`${PV}`, `${PVR}`, `${PV%%.*}`, `${PV%.*}`,
+/// `$(ver_cut R)`); None when anything else with a `$` is left.
+fn expand(v: &str, version: &str) -> Option<String> {
+    let pv = version::without_revision(version);
+    let mut s = v.replace("${PVR}", version).replace("${PV%%.*}", pv.split('.').next().unwrap_or(pv)).replace("${PV%.*}", pv.rsplit_once('.').map_or(pv, |(a, _)| a)).replace("${PV}", pv);
+    while let Some(i) = s.find("$(ver_cut ") {
+        let end = i + s[i..].find(')')?;
+        let args: Vec<&str> = s[i + 10..end].split_whitespace().collect();
+        let cut = ver_cut(args.first()?, args.get(1).map_or(pv, |a| if *a == "${PV}" { pv } else { a }))?;
+        s.replace_range(i..=end, &cut);
+    }
+    let s = s.replace("$PV", pv);
+    (!s.contains('$')).then_some(s)
+}
+
+/// Whether a condition tests for a live (9999) version, and with which sense: `Some(true)` when
+/// it holds for live versions (`== *9999*`), `Some(false)` when it holds for the others (`!=`).
+fn live_test(cond: &str) -> Option<bool> {
+    (cond.contains("PV") && cond.contains("9999")).then(|| !(cond.contains("!=") || cond.contains("! [[")))
+}
+
+/// The same keys from the ebuild's text, for `version`, when no cache has it: top-level
+/// assignments, and those in `if`/`else` blocks and `&&`/`||` one-liners that test for a live
+/// version (other conditions are read as true). Single or double quotes, values over several
+/// lines and trailing comments are understood; values using other variables are left out.
+pub fn parse_ebuild(text: &str, version: &str) -> Meta {
+    let live = version.contains("9999");
     let mut m = Meta { slot: "0".into(), ..Default::default() };
-    for l in text.lines() {
-        let l = l.trim();
-        let Some((k, v)) = l.split_once('=') else { continue };
-        let v = v.trim();
-        let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(v);
-        if v.contains('$') {
+    // per open `if`: Some(applies) for a live test, None otherwise
+    let mut stack: Vec<Option<bool>> = Vec::new();
+    let mut lines = text.lines();
+    while let Some(raw) = lines.next() {
+        let l = raw.trim();
+        if l.starts_with('#') || l.is_empty() {
             continue;
         }
-        match k {
-            "DESCRIPTION" => m.desc = v.to_string(),
-            "HOMEPAGE" => m.home = v.to_string(),
-            "IUSE" => m.iuse = v.to_string(),
-            "KEYWORDS" => m.keywords = v.to_string(),
-            "SLOT" => m.slot = v.to_string(),
-            _ => {}
+        if let Some(cond) = l.strip_prefix("if ") {
+            stack.push(live_test(cond).map(|sense| sense == live));
+            continue;
+        }
+        if l.starts_with("elif ") {
+            if let Some(top) = stack.last_mut() {
+                *top = None;
+            }
+            continue;
+        }
+        if l == "else" || l.starts_with("else ") || l.starts_with("else;") {
+            if let Some(Some(a)) = stack.last_mut() {
+                *a = !*a;
+            }
+            continue;
+        }
+        if l == "fi" || l.starts_with("fi ") || l.starts_with("fi;") {
+            stack.pop();
+            continue;
+        }
+        if stack.contains(&Some(false)) {
+            continue;
+        }
+        // `[[ ${PV} != *9999* ]] && KEYWORDS=...`, `[[ ... ]] || KEYWORDS=...`
+        let mut stmt = l;
+        for (op, holds) in [("&&", true), ("||", false)] {
+            if let Some((cond, rest)) = stmt.split_once(op) {
+                if let Some(sense) = live_test(cond) {
+                    if (sense == live) != holds {
+                        stmt = "";
+                    } else {
+                        stmt = rest.trim();
+                    }
+                }
+            }
+        }
+        let Some((k, rest)) = stmt.split_once('=') else { continue };
+        let (key, append) = match k.strip_suffix('+') {
+            Some(k) => (k.trim(), true),
+            None => (k.trim(), false),
+        };
+        let field = match key {
+            "DESCRIPTION" => &mut m.desc,
+            "HOMEPAGE" => &mut m.home,
+            "IUSE" => &mut m.iuse,
+            "KEYWORDS" => &mut m.keywords,
+            "SLOT" => &mut m.slot,
+            _ => continue,
+        };
+        // the value: quoted (possibly over several lines) or a bare word
+        let value = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let mut acc = rest[1..].to_string();
+                loop {
+                    if let Some(end) = acc.find(q) {
+                        acc.truncate(end);
+                        break Some(acc);
+                    }
+                    match lines.next() {
+                        Some(next) => {
+                            acc.push(' ');
+                            acc.push_str(next.trim());
+                        }
+                        None => break None,
+                    }
+                }
+            }
+            _ => Some(rest.split(|c: char| c.is_whitespace() || c == ';' || c == '#').next().unwrap_or("").to_string()),
+        };
+        let Some(value) = value.and_then(|v| expand(&v, version)) else { continue };
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if append && !field.is_empty() {
+            field.push(' ');
+            field.push_str(&value);
+        } else {
+            *field = value;
         }
     }
     m
 }
 
-type Found = Vec<(String, String, Meta, String)>; // (cat, pn, meta, version)
+type Found = Vec<(String, String, Meta, String, u8)>; // (cat, pn, meta, version, source)
 
 /// One category of one repository.
 fn read_unit(inp: &Inputs, loc: &Path, cat: &str) -> Found {
@@ -225,7 +381,7 @@ fn read_unit(inp: &Inputs, loc: &Path, cat: &str) -> Found {
             let pf = name_of(&e.path());
             let Some((pn, v)) = crate::workflow::autounmask::split_pv(&pf) else { continue };
             let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-            out.push((cat.to_string(), pn.to_string(), parse_meta(&text), v.to_string()));
+            out.push((cat.to_string(), pn.to_string(), parse_meta(&text), v.to_string(), SRC_CACHE));
         }
         return out;
     }
@@ -239,11 +395,12 @@ fn read_unit(inp: &Inputs, loc: &Path, cat: &str) -> Found {
             if n != pn {
                 continue;
             }
-            let meta = match std::fs::read_to_string(edb.join(pf)) {
-                Ok(t) => parse_meta(&t),
-                Err(_) => parse_ebuild(&std::fs::read_to_string(e.path()).unwrap_or_default()),
+            // Portage's generated entry, unless the ebuild changed after it was written
+            let (meta, src) = match std::fs::read_to_string(edb.join(pf)).ok().filter(|t| edb_fresh(t, &edb.join(pf), &e.path())) {
+                Some(t) => (parse_meta(&t), SRC_EDB),
+                None => (parse_ebuild(&std::fs::read_to_string(e.path()).unwrap_or_default(), v), SRC_EBUILD),
             };
-            out.push((cat.to_string(), pn.clone(), meta, v.to_string()));
+            out.push((cat.to_string(), pn.clone(), meta, v.to_string(), src));
         }
     }
     out
@@ -276,15 +433,17 @@ pub fn build(inp: &Inputs, accept_keywords: &str, arch: &str) -> (Header, Vec<Pk
         hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
     let mut by_cp: HashMap<(String, String), Pkg> = HashMap::new();
+    let mut sources = vec![[0u32; 3]; inp.repos.len()];
     for (repo, found) in results.into_iter().flatten() {
-        for (cat, pn, m, v) in found {
+        for (cat, pn, m, v, src) in found {
+            sources[repo][src.min(2) as usize] += 1;
             let p = by_cp.entry((cat.clone(), pn.clone())).or_insert_with(|| Pkg { cat, name: pn, ..Default::default() });
             let newest = p.versions.iter().all(|x| vercmp(&v, &x.id).is_ge());
             if newest || p.desc.is_empty() {
                 p.desc = m.desc;
                 p.home = m.home;
             }
-            p.versions.push(Ver { id: v, repo: repo as u16, slot: m.slot, keywords: m.keywords, iuse: m.iuse, vis: 0 });
+            p.versions.push(Ver { id: v, repo: repo as u16, slot: m.slot, keywords: m.keywords, iuse: m.iuse, vis: 0, src });
         }
     }
     let mut pkgs: Vec<Pkg> = by_cp.into_values().collect();
@@ -299,6 +458,7 @@ pub fn build(inp: &Inputs, accept_keywords: &str, arch: &str) -> (Header, Vec<Pk
         accept_key: accept_key(inp),
         accept_keywords: accept_keywords.to_string(),
         arch: arch.to_string(),
+        sources,
     };
     let mut out = (header, pkgs);
     apply_rules(inp, &mut out.0, &mut out.1);
@@ -372,6 +532,12 @@ fn encode_header(w: &mut W, h: &Header) {
     w.str(&h.accept_key);
     w.str(&h.accept_keywords);
     w.str(&h.arch);
+    w.u32(h.sources.len());
+    for s in &h.sources {
+        for n in s {
+            w.u32(*n as usize);
+        }
+    }
 }
 
 fn decode_header(r: &mut R) -> Option<Header> {
@@ -387,6 +553,9 @@ fn decode_header(r: &mut R) -> Option<Header> {
     h.accept_key = r.str()?.to_string();
     h.accept_keywords = r.str()?.to_string();
     h.arch = r.str()?.to_string();
+    for _ in 0..r.u32()? {
+        h.sources.push([r.u32()? as u32, r.u32()? as u32, r.u32()? as u32]);
+    }
     Some(h)
 }
 
@@ -411,6 +580,7 @@ pub fn encode(h: &Header, pkgs: &[Pkg]) -> Vec<u8> {
             recs.str(&v.keywords);
             recs.str(&v.iuse);
             recs.0.push(v.vis);
+            recs.0.push(v.src);
         }
     }
     let mut w = W(MAGIC.to_vec());
@@ -529,7 +699,7 @@ impl Loaded {
         let mut r = R { b: &self.buf, at: self.records + *self.offsets.get(i)? as usize };
         let mut p = Pkg { cat: r.str()?.into(), name: r.str()?.into(), desc: r.str()?.into(), home: r.str()?.into(), versions: Vec::new() };
         for _ in 0..r.u32()? {
-            p.versions.push(Ver { id: r.str()?.into(), repo: r.u32()? as u16, slot: r.str()?.into(), keywords: r.str()?.into(), iuse: r.str()?.into(), vis: *r.take(1)?.first()? });
+            p.versions.push(Ver { id: r.str()?.into(), repo: r.u32()? as u16, slot: r.str()?.into(), keywords: r.str()?.into(), iuse: r.str()?.into(), vis: *r.take(1)?.first()?, src: *r.take(1)?.first()? });
         }
         Some(p)
     }
@@ -668,38 +838,119 @@ pub fn open_fresh(cfg: &crate::config::Config, exec: &crate::runner::executor::E
     }
 }
 
-/// One package a fast update upgrades, decided from the index alone.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    /// `cat/pn:slot`, or `cat/pn` for a @world entry whose newest version is in a new slot.
-    pub atom: String,
-    pub installed: String,
-    pub available: String,
+/// Why a fast update hands a package to Portage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Why {
+    /// A newer installable version in the installed slot.
+    Newer,
+    /// A newer version in a repository without a metadata cache: its keywords and slot were read
+    /// from the ebuild's text, so Portage decides whether it is installable.
+    Unverified,
+    /// A plain @world entry whose newest version is in a slot not installed.
+    NewSlot,
+    /// The installed slot has nothing installable left; a newer version is in another slot.
+    SlotMoved,
+    /// The installed version is masked now (`package.mask`): Portage replaces it.
+    Masked,
+    /// Same version, rebuilt for USE: a flag turned on or off, or (`--newuse`) added to or
+    /// removed from IUSE.
+    UseFlags,
 }
 
-/// What `emerge --update --deep @world` would upgrade by version, without asking Portage: for every
-/// installed slot, the newest visible version in that slot when it is newer (`cat/pn:slot`); for
-/// every plain `cat/pn` in @world, its newest visible version when that is in a slot not
-/// installed and newer than everything installed (`cat/pn`). USE changes are not looked at.
-pub fn update_targets(l: &Loaded, installed: &[crate::backend::vdb::InstalledPkg], world: &[String]) -> Vec<Target> {
+impl Why {
+    pub fn label(self) -> &'static str {
+        match self {
+            Why::Newer => "newer version",
+            Why::Unverified => "newer version, keywords checked by Portage",
+            Why::NewSlot => "new slot of a @world package",
+            Why::SlotMoved => "moved to another slot",
+            Why::Masked => "installed version is masked",
+            Why::UseFlags => "USE flags changed",
+        }
+    }
+}
+
+/// One package a fast update hands to Portage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// `cat/pn:slot`, or `cat/pn` (no slot installed, or the slot changed).
+    pub atom: String,
+    pub installed: String,
+    /// The version that makes it a target (the installed one for `UseFlags` and `Masked`).
+    pub available: String,
+    /// Repository of `available`.
+    pub repo: String,
+    pub why: Why,
+    /// For `UseFlags`: the flags added (`+x`) and removed (`-y`).
+    pub detail: String,
+}
+
+fn flag_names(iuse: &str) -> std::collections::BTreeSet<&str> {
+    iuse.split_whitespace().map(|f| f.trim_start_matches(['+', '-'])).collect()
+}
+
+/// What `emerge --update --deep --newuse @world` would act on, decided from the index without
+/// asking Portage; Portage then resolves exactly these. Per installed package (first that applies):
+/// a newer installable version in its slot (`cat/pn:slot`); a newer non-live version read from an
+/// ebuild without cache (`Unverified`); its slot gone with a newer version elsewhere (`cat/pn`);
+/// its version masked; its IUSE changed since the build (when `iuse` gives the recorded IUSE per
+/// `cat/pf`). Then every plain `cat/pn` in @world whose newest version is in a slot not installed.
+pub fn update_targets(l: &Loaded, installed: &[crate::backend::vdb::InstalledPkg], world: &[String], iuse: Option<&HashMap<String, String>>) -> Vec<Target> {
     use std::collections::BTreeMap;
     let mut by_cp: BTreeMap<String, Vec<&crate::backend::vdb::InstalledPkg>> = BTreeMap::new();
     for p in installed {
         by_cp.entry(p.atom()).or_default().push(p);
     }
     let main = |s: &str| s.split('/').next().unwrap_or("").to_string();
+    let repo_name = |v: &Ver| l.header.repos.get(v.repo as usize).cloned().unwrap_or_default();
+    let live = |v: &str| v.contains("9999");
     let mut out: Vec<Target> = Vec::new();
+    let push = |t: Target, out: &mut Vec<Target>| {
+        if !out.iter().any(|x| x.atom == t.atom) {
+            out.push(t);
+        }
+    };
     let pkg_of = |cp: &str| l.find(cp).and_then(|i| l.get(i));
     for (cp, inst) in &by_cp {
         let Some(pkg) = pkg_of(cp) else { continue };
-        let visible: Vec<&Ver> = pkg.versions.iter().filter(|v| v.vis == rules::VISIBLE).collect();
+        let slots: std::collections::BTreeSet<&str> = inst.iter().map(|p| p.slot.as_str()).collect();
         for p in inst {
+            let in_slot = |v: &Ver| p.slot.is_empty() || main(&v.slot) == p.slot;
+            let atom = if p.slot.is_empty() { cp.clone() } else { format!("{cp}:{}", p.slot) };
+            let newer = |v: &Ver| vercmp(&v.id, &p.version).is_gt() && !inst.iter().any(|q| q.version == v.id);
+            let target = |atom: &str, v: &Ver, why: Why, detail: String| Target { atom: atom.to_string(), installed: p.version.clone(), available: v.id.clone(), repo: repo_name(v), why, detail };
             // versions are sorted oldest first
-            let Some(best) = visible.iter().rev().find(|v| p.slot.is_empty() || main(&v.slot) == p.slot) else { continue };
-            if vercmp(&best.id, &p.version).is_gt() && !inst.iter().any(|q| q.version == best.id) {
-                let atom = if p.slot.is_empty() { cp.clone() } else { format!("{cp}:{}", p.slot) };
-                if !out.iter().any(|t| t.atom == atom) {
-                    out.push(Target { atom, installed: p.version.clone(), available: best.id.clone() });
+            if let Some(v) = pkg.versions.iter().rev().find(|v| v.vis == rules::VISIBLE && in_slot(v) && newer(v)) {
+                push(target(&atom, v, Why::Newer, String::new()), &mut out);
+                continue;
+            }
+            // keywords and slot of an uncached ebuild are a best guess: let Portage look
+            if let Some(v) = pkg.versions.iter().rev().find(|v| v.src == SRC_EBUILD && v.vis != rules::MASKED && !live(&v.id) && newer(v)) {
+                push(target(&atom, v, Why::Unverified, String::new()), &mut out);
+                continue;
+            }
+            let has_slot = pkg.versions.iter().any(|v| v.vis == rules::VISIBLE && in_slot(v));
+            if !has_slot && slots.len() == 1 && !p.slot.is_empty() {
+                if let Some(v) = pkg.versions.iter().rev().find(|v| v.vis == rules::VISIBLE && newer(v)) {
+                    push(target(cp, v, Why::SlotMoved, String::new()), &mut out);
+                    continue;
+                }
+            }
+            let same: Vec<&Ver> = pkg.versions.iter().filter(|v| v.id == p.version).collect();
+            let mine = same.iter().find(|v| p.repo.is_empty() || repo_name(v) == p.repo).or(same.first()).copied();
+            let Some(mine) = mine else { continue };
+            if mine.vis == rules::MASKED && has_slot {
+                push(target(&atom, mine, Why::Masked, String::new()), &mut out);
+                continue;
+            }
+            if let Some(recorded) = iuse.and_then(|m| m.get(&format!("{cp}-{}", p.version))) {
+                if mine.src != SRC_EBUILD && !live(&p.version) {
+                    let (old, new) = (flag_names(recorded), flag_names(&mine.iuse));
+                    if old != new {
+                        let mut d: Vec<String> = new.difference(&old).map(|f| format!("+{f}")).collect();
+                        d.extend(old.difference(&new).map(|f| format!("-{f}")));
+                        push(target(&atom, mine, Why::UseFlags, format!("IUSE {}", d.join(" "))), &mut out);
+                    }
                 }
             }
         }
@@ -714,8 +965,8 @@ pub fn update_targets(l: &Loaded, installed: &[crate::backend::vdb::InstalledPkg
         let inst = by_cp.get(w.as_str()).map(Vec::as_slice).unwrap_or(&[]);
         let newest = inst.iter().map(|p| p.version.as_str()).max_by(|a, b| vercmp(a, b));
         let new_slot = !inst.iter().any(|p| p.slot.is_empty() || p.slot == main(&best.slot));
-        if new_slot && newest.is_none_or(|n| vercmp(&best.id, n).is_gt()) && !out.iter().any(|t| t.atom == *w) {
-            out.push(Target { atom: w.clone(), installed: newest.unwrap_or("-").to_string(), available: best.id.clone() });
+        if new_slot && newest.is_none_or(|n| vercmp(&best.id, n).is_gt()) && !out.iter().any(|t| t.atom == *w || t.atom.split(':').next() == Some(w.as_str())) {
+            out.push(Target { atom: w.clone(), installed: newest.unwrap_or("-").to_string(), available: best.id.clone(), repo: repo_name(best), why: Why::NewSlot, detail: String::new() });
         }
     }
     out
