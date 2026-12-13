@@ -11,6 +11,7 @@ const SCRIPT: &str = r#"
 import os, sys
 mode, jobs = sys.argv[1], max(1, int(sys.argv[2]))
 import portage
+from portage.versions import _pkg_str
 from _emerge.Package import Package
 from _emerge.RootConfig import RootConfig
 eroot = portage.settings["EROOT"]
@@ -37,9 +38,11 @@ def check(chunk):
             src = repo if in_repo(cpv, repo) else None
             if src is None and not portdb.cpv_exists(cpv):
                 continue
-            inst = Package(built=True, cpv=cpv, installed=True, metadata=vmeta, root_config=root_config, type_name="installed")
+            inst = Package(built=True, cpv=_pkg_str(cpv, db=vardb), installed=True, metadata=vmeta, root_config=root_config, type_name="installed")
             pmeta = dict(zip(pkeys, portdb.aux_get(cpv, pkeys, myrepo=src)))
-            pkg = Package(built=False, cpv=cpv, installed=False, metadata=pmeta, root_config=root_config, type_name="ebuild")
+            # linked to the repository db, as emerge's depgraph does (vardb's cpv would make
+            # Package take the built-package path)
+            pkg = Package(built=False, cpv=_pkg_str(cpv, db=portdb), installed=False, metadata=pmeta, root_config=root_config, type_name="ebuild")
             forced = set(pkg.use.force) | set(pkg.use.mask)
             o_iuse, o_use = set(inst.iuse.all), set(inst.use.enabled)
             c_iuse, c_use = set(pkg.iuse.all), set(pkg.use.enabled)

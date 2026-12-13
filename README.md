@@ -672,6 +672,7 @@ for update, install and sync.
     `package.use`, forced, masked and stable-masked flags) and IUSE, with the same package objects and
     rule emerge's resolver uses, in one Python process split over a few workers (about a second).
     Without Portage's Python modules port compares IUSE only and says so.
+    `contrib/usecheck-playground.py` checks this against emerge itself on a throwaway Portage system.
 
   Portage still decides: a target it would not merge (a conflict, a dependency holding an older
   version back) is simply not merged.
