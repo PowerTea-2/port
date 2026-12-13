@@ -473,7 +473,7 @@ pub fn cmd_update_fast(ctx: &Ctx, a: &UpdateArgs, p: &mut dyn Prompter) -> Resul
     let fallback = rebuilds.is_none() && mode == Some(usecheck::Mode::NewUse);
     let mut targets = crate::index::update_targets(&l, &installed, &world, fallback.then_some(&iuse));
     add_rebuilds(&mut targets, &installed, rebuilds.unwrap_or_default());
-    println!("Checked {} installed packages against port's index in {ms:.0} ms: {} to update.", installed.len(), targets.len());
+    println!("Checked {} installed packages against port's index in {ms:.0} ms: {} for Portage to update.", installed.len(), targets.len());
     match &checked {
         Some((Ok(r), took)) => {
             let gone = r.installed.saturating_sub(r.compared + r.failed);

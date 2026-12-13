@@ -4,45 +4,49 @@
 //! workers, so it costs about a second where `emerge -uDN @world` spends its whole resolution.
 use crate::runner::executor::Executor;
 
-/// Same comparison as Portage's `depgraph._reinstall_for_flags`, for the installed version.
+/// Same objects and comparison as emerge's depgraph (`_emerge.Package.Package` for the installed
+/// package and for its ebuild, then `_reinstall_for_flags`): the ebuild's enabled flags already
+/// leave out masked and stable-masked ones, exactly as emerge sees them.
 const SCRIPT: &str = r#"
 import os, sys
 mode, jobs = sys.argv[1], max(1, int(sys.argv[2]))
 import portage
+from _emerge.Package import Package
+from _emerge.RootConfig import RootConfig
 eroot = portage.settings["EROOT"]
-vardb = portage.db[eroot]["vartree"].dbapi
-portdb = portage.db[eroot]["porttree"].dbapi
+trees = portage.db[eroot]
+vardb = trees["vartree"].dbapi
+portdb = trees["porttree"].dbapi
+root_config = RootConfig(portage.settings, trees, None)
+vkeys = sorted(vardb._aux_cache_keys)
+pkeys = sorted(portdb._aux_cache_keys)
 cpvs = sorted(vardb.cpv_all())
-keys = [k for k in getattr(portage.config, "_setcpv_aux_keys", ()) if k != "repository"]
 
-def names(iuse):
-    return {f.lstrip("+-") for f in iuse.split()}
+def in_repo(cpv, repo):
+    try:
+        return bool(repo) and bool(portdb.findname2(cpv, myrepo=repo)[0])
+    except Exception:
+        return False
 
 def check(chunk):
-    settings = portage.config(clone=portage.settings)
     out, compared, failed = [], 0, []
     for cpv in chunk:
         try:
-            o_iuse, o_use, repo = vardb.aux_get(cpv, ["IUSE", "USE", "repository"])
-            src = repo if repo and portdb.findname2(cpv, myrepo=repo)[0] else None
+            vmeta = dict(zip(vkeys, vardb.aux_get(cpv, vkeys)))
+            repo = vmeta.get("repository") or ""
+            src = repo if in_repo(cpv, repo) else None
             if src is None and not portdb.cpv_exists(cpv):
                 continue
-            c_iuse = names(portdb.aux_get(cpv, ["IUSE"], myrepo=src)[0])
-            try:
-                if not (keys and src):
-                    raise LookupError
-                meta = dict(zip(keys, portdb.aux_get(cpv, keys, myrepo=src)))
-                meta["repository"] = src
-                settings.setcpv(cpv, mydb=meta)
-            except Exception:
-                settings.setcpv(cpv, mydb=portdb)
-            c_use = set(settings["PORTAGE_USE"].split())
-            forced = set(settings.useforce) | set(settings.usemask)
+            inst = Package(built=True, cpv=cpv, installed=True, metadata=vmeta, root_config=root_config, type_name="installed")
+            pmeta = dict(zip(pkeys, portdb.aux_get(cpv, pkeys, myrepo=src)))
+            pkg = Package(built=False, cpv=cpv, installed=False, metadata=pmeta, root_config=root_config, type_name="ebuild")
+            forced = set(pkg.use.force) | set(pkg.use.mask)
+            o_iuse, o_use = set(inst.iuse.all), set(inst.use.enabled)
+            c_iuse, c_use = set(pkg.iuse.all), set(pkg.use.enabled)
         except Exception as e:
-            failed.append("%s: %s" % (cpv, e))
+            failed.append("%s: %s: %s" % (cpv, type(e).__name__, e))
             continue
         compared += 1
-        o_iuse, o_use = names(o_iuse), set(o_use.split())
         was, now = o_iuse & o_use, c_iuse & c_use
         flags = [("+" if f in now else "-") + f for f in sorted(was ^ now) if f != "test"]
         if mode == "newuse":

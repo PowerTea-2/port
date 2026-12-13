@@ -669,8 +669,12 @@ for update, install and sync.
   - *installed version is masked*: Portage replaces it with the best visible one;
   - *USE flags changed*: what `--newuse` (or `--changed-use`) would rebuild. Portage itself compares
     the flags each installed package was built with against its current USE (profile, `make.conf`,
-    `package.use`, forced and masked flags) and IUSE, in one Python process split over a few workers
-    (about a second). Without Portage's Python modules port compares IUSE only and says so.
+    `package.use`, forced, masked and stable-masked flags) and IUSE, with the same package objects and
+    rule emerge's resolver uses, in one Python process split over a few workers (about a second).
+    Without Portage's Python modules port compares IUSE only and says so.
+
+  Portage still decides: a target it would not merge (a conflict, a dependency holding an older
+  version back) is simply not merged.
 
   Then one line per repository: how its versions were read (metadata cache, Portage's cache in
   `/var/cache/edb/dep`, or the ebuild) and how many installed packages come from it; installed packages
